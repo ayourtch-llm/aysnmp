@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 oside = { path = "../oside" }
 aycallhome = { path = "../aycallhome" }
+ayurl = { path = "../ayurl" }
 tokio = { version = "1", features = ["full"] }
 indexmap = { version = "2", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }

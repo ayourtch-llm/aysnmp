@@ -1,3 +1,465 @@
-fn main() {
-    println!("Hello, world!");
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
+
+use aysnmp::status::get_device_interface_status;
+use aysnmp::types::{
+    AuthAlgorithm, PrivAlgorithm, SnmpCredential, SnmpCredentialProvider, SnmpVersion,
+};
+use aysnmp::walk::snmp_walk;
+
+// ─── Credential args (shared across subcommands) ─────────────────────────────
+
+#[derive(clap::Args, Debug, Clone)]
+struct CredentialArgs {
+    /// SNMPv2c community string (required unless --v3-user is provided)
+    #[arg(long)]
+    community: Option<String>,
+
+    /// SNMPv3 username (if set, v3 is used and --community is ignored)
+    #[arg(long)]
+    v3_user: Option<String>,
+
+    /// SNMPv3 authentication algorithm (MD5, SHA1)
+    #[arg(long)]
+    v3_auth_algo: Option<AuthAlgorithm>,
+
+    /// SNMPv3 authentication password
+    #[arg(long)]
+    v3_auth_pass: Option<String>,
+
+    /// SNMPv3 privacy algorithm (DES, AES-128)
+    #[arg(long)]
+    v3_priv_algo: Option<PrivAlgorithm>,
+
+    /// SNMPv3 privacy password
+    #[arg(long)]
+    v3_priv_pass: Option<String>,
+}
+
+impl CredentialArgs {
+    /// Build an `SnmpVersion` from these args, or exit with an error message.
+    fn to_snmp_version(&self) -> SnmpVersion {
+        if let Some(ref user) = self.v3_user {
+            SnmpVersion::V3 {
+                user: user.clone(),
+                auth_algorithm: self.v3_auth_algo.clone(),
+                auth_password: self.v3_auth_pass.clone(),
+                priv_algorithm: self.v3_priv_algo.clone(),
+                priv_password: self.v3_priv_pass.clone(),
+            }
+        } else if let Some(ref community) = self.community {
+            SnmpVersion::V2c {
+                community: community.clone(),
+            }
+        } else {
+            eprintln!("error: either --community or --v3-user must be provided");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ─── CLI definition ───────────────────────────────────────────────────────────
+
+#[derive(Parser, Debug)]
+#[command(name = "aysnmp", about = "SNMP querier CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Perform an SNMP walk on a single device and print results
+    Walk {
+        /// Target IP address
+        #[arg(long)]
+        target: String,
+
+        /// Starting OID for the walk
+        #[arg(long)]
+        oid: String,
+
+        #[command(flatten)]
+        creds: CredentialArgs,
+    },
+
+    /// Get device interface status and print as JSON
+    Status {
+        /// Target IP address
+        #[arg(long)]
+        target: String,
+
+        #[command(flatten)]
+        creds: CredentialArgs,
+    },
+
+    /// Bulk-poll a fleet of devices and save results to a URL
+    Bulk {
+        /// Source URL(s) containing Vec<Device> JSON (repeatable)
+        #[arg(long = "source-url", required = true)]
+        source_urls: Vec<String>,
+
+        /// Output URL to write Vec<DeviceStatus> JSON
+        #[arg(long)]
+        output_url: String,
+
+        /// Number of parallel device polls
+        #[arg(long, default_value_t = 10)]
+        parallel: usize,
+
+        /// IP version selection policy (v4-only, prefer-v4, prefer-v6, v6-only)
+        #[arg(long, default_value = "v4-only")]
+        ip_policy: String,
+
+        /// Timeout (ms) for the initial SYS_NAME probe
+        #[arg(long, default_value_t = 200)]
+        start_timeout: u64,
+
+        /// Timeout (ms) for subsequent walks after probe succeeds
+        #[arg(long, default_value_t = 500)]
+        main_timeout: u64,
+
+        #[command(flatten)]
+        creds: CredentialArgs,
+    },
+}
+
+// ─── CLI SnmpCredentialProvider ───────────────────────────────────────────────
+
+/// A credential provider that returns the same credential for every target,
+/// caching it internally.
+struct CliCredentialProvider {
+    version: SnmpVersion,
+    main_timeout: Duration,
+    cache: RwLock<HashMap<String, SnmpCredential>>,
+}
+
+impl CliCredentialProvider {
+    fn new(version: SnmpVersion, main_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            version,
+            main_timeout,
+            cache: RwLock::new(HashMap::new()),
+        })
+    }
+}
+
+impl SnmpCredentialProvider for CliCredentialProvider {
+    fn get_snmp_credential(&self, target: &str) -> Option<SnmpCredential> {
+        // Check cache first
+        {
+            let cache = self.cache.read().expect("cache read lock poisoned");
+            if let Some(cred) = cache.get(target) {
+                return Some(cred.clone());
+            }
+        }
+        // Build a new credential and cache it
+        let mut cred = SnmpCredential::new(self.version.clone());
+        cred.timeout = self.main_timeout;
+        {
+            let mut cache = self.cache.write().expect("cache write lock poisoned");
+            cache.insert(target.to_string(), cred.clone());
+        }
+        Some(cred)
+    }
+}
+
+// ─── IP version selection ─────────────────────────────────────────────────────
+
+/// Attempt a SYS_NAME probe against `ip` with the given timeout.
+/// Returns `true` if the probe succeeds, `false` on failure.
+async fn probe_sys_name(ip: &str, version: &SnmpVersion, timeout_ms: u64) -> bool {
+    let mut cred = SnmpCredential::new(version.clone());
+    cred.timeout = Duration::from_millis(timeout_ms);
+
+    match snmp_walk(ip, &cred, aysnmp::oids::SYS_NAME).await {
+        Ok(_map) => true,
+        Err(e) => {
+            warn!(ip = ip, "SYS_NAME probe failed: {}", e);
+            false
+        }
+    }
+}
+
+/// Given a device and an IP policy, return the IP to use (or None to skip).
+/// Performs sequential probes as described in spec.
+async fn select_ip(
+    device: &aycallhome::Device,
+    ip_policy: &str,
+    version: &SnmpVersion,
+    start_timeout_ms: u64,
+) -> Option<String> {
+    let v4 = device.last_ipv4.as_deref();
+    let v6 = device.last_ipv6.as_deref();
+
+    match ip_policy {
+        "v4-only" => {
+            let ip = v4?;
+            // For v4-only, no probe needed for IP selection — just use v4 directly.
+            // (Probe happens implicitly when get_device_interface_status is called)
+            // However, we still probe to confirm reachability per spec.
+            if probe_sys_name(ip, version, start_timeout_ms).await {
+                Some(ip.to_string())
+            } else {
+                None
+            }
+        }
+        "v6-only" => {
+            let ip = v6?;
+            if probe_sys_name(ip, version, start_timeout_ms).await {
+                Some(ip.to_string())
+            } else {
+                None
+            }
+        }
+        "prefer-v4" => {
+            if let Some(ip4) = v4 {
+                if probe_sys_name(ip4, version, start_timeout_ms).await {
+                    return Some(ip4.to_string());
+                }
+            }
+            if let Some(ip6) = v6 {
+                if probe_sys_name(ip6, version, start_timeout_ms).await {
+                    return Some(ip6.to_string());
+                }
+            }
+            None
+        }
+        "prefer-v6" => {
+            if let Some(ip6) = v6 {
+                if probe_sys_name(ip6, version, start_timeout_ms).await {
+                    return Some(ip6.to_string());
+                }
+            }
+            if let Some(ip4) = v4 {
+                if probe_sys_name(ip4, version, start_timeout_ms).await {
+                    return Some(ip4.to_string());
+                }
+            }
+            None
+        }
+        other => {
+            warn!("unknown ip-policy '{}', treating as v4-only", other);
+            let ip = v4?;
+            if probe_sys_name(ip, version, start_timeout_ms).await {
+                Some(ip.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// ─── Entry point ──────────────────────────────────────────────────────────────
+
+#[tokio::main]
+async fn main() {
+    ayurl::init_tracing();
+    let cli = Cli::parse();
+
+    match cli.command {
+        // ── walk ──────────────────────────────────────────────────────────────
+        Commands::Walk { target, oid, creds } => {
+            let version = creds.to_snmp_version();
+            let credential = SnmpCredential::new(version);
+
+            match snmp_walk(&target, &credential, &oid).await {
+                Ok(map) => {
+                    for (k, v) in &map {
+                        println!("{} = {}", k, v);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("walk error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // ── status ────────────────────────────────────────────────────────────
+        Commands::Status { target, creds } => {
+            let version = creds.to_snmp_version();
+            let credential = SnmpCredential::new(version);
+
+            match get_device_interface_status(&target, &credential).await {
+                Ok(status) => {
+                    let json = serde_json::to_string_pretty(&status)
+                        .expect("serialization failed");
+                    println!("{}", json);
+                }
+                Err(e) => {
+                    eprintln!("status error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // ── bulk ──────────────────────────────────────────────────────────────
+        Commands::Bulk {
+            source_urls,
+            output_url,
+            parallel,
+            ip_policy,
+            start_timeout,
+            main_timeout,
+            creds,
+        } => {
+            let version = creds.to_snmp_version();
+            let provider =
+                CliCredentialProvider::new(version.clone(), Duration::from_millis(main_timeout));
+
+            // ── Fetch all devices from source URLs ────────────────────────────
+            let mut all_devices: Vec<aycallhome::Device> = Vec::new();
+            for url in &source_urls {
+                info!("fetching devices from {}", url);
+                match ayurl::get(url).await {
+                    Ok(response) => match response.bytes().await {
+                        Ok(bytes) => {
+                            match serde_json::from_slice::<Vec<aycallhome::Device>>(&bytes) {
+                                Ok(devices) => {
+                                    info!("loaded {} devices from {}", devices.len(), url);
+                                    all_devices.extend(devices);
+                                }
+                                Err(e) => {
+                                    warn!("failed to parse devices from {}: {}", url, e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!("failed to read response from {}: {}", url, e);
+                        }
+                    },
+                    Err(e) => {
+                        warn!("failed to fetch {}: {}", url, e);
+                    }
+                }
+            }
+
+            info!("total devices loaded: {}", all_devices.len());
+
+            // ── Deduplicate: for each device, determine the candidate IP,
+            //    then keep only the most-recently-seen entry per IP. ──────────
+            // We first do a pass to get candidate IPs, then deduplicate.
+            // "Most recent last_seen wins" per spec.
+            // Since we just need the Device (ip selection happens later),
+            // deduplicate by serial (or by last_ipv4/last_ipv6) keeping
+            // the most recently seen entry.
+            let mut by_serial: HashMap<String, aycallhome::Device> = HashMap::new();
+            for device in all_devices {
+                let serial = device.serial.clone();
+                let entry = by_serial.entry(serial).or_insert_with(|| device.clone());
+                // Keep the one with the most recent last_seen
+                if device.last_seen() > entry.last_seen() {
+                    *entry = device;
+                }
+            }
+
+            let devices: Vec<aycallhome::Device> = by_serial.into_values().collect();
+            info!("after deduplication: {} unique devices", devices.len());
+
+            // ── Poll all devices in parallel with semaphore ───────────────────
+            let semaphore = Arc::new(Semaphore::new(parallel));
+            let provider_arc: Arc<dyn SnmpCredentialProvider> = provider;
+            let mut tasks = Vec::new();
+
+            for device in devices {
+                let sem = semaphore.clone();
+                let prov = provider_arc.clone();
+                let policy = ip_policy.clone();
+                let ver = version.clone();
+                let start_to = start_timeout;
+                let main_to = main_timeout;
+
+                let task = tokio::spawn(async move {
+                    let _permit = sem.acquire().await.expect("semaphore closed");
+
+                    // Select IP with probing
+                    let ip = match select_ip(&device, &policy, &ver, start_to).await {
+                        Some(ip) => ip,
+                        None => {
+                            warn!(
+                                serial = %device.serial,
+                                "no reachable IP found, skipping"
+                            );
+                            return None;
+                        }
+                    };
+
+                    // Get credential (with correct main timeout)
+                    let credential = match prov.get_snmp_credential(&ip) {
+                        Some(mut c) => {
+                            c.timeout = Duration::from_millis(main_to);
+                            c
+                        }
+                        None => {
+                            warn!(ip = %ip, "no credential available, skipping");
+                            return None;
+                        }
+                    };
+
+                    match get_device_interface_status(&ip, &credential).await {
+                        Ok(status) => {
+                            info!(ip = %ip, "polled successfully");
+                            Some(status)
+                        }
+                        Err(e) => {
+                            warn!(ip = %ip, "polling failed: {}", e);
+                            None
+                        }
+                    }
+                });
+
+                tasks.push(task);
+            }
+
+            // Collect results
+            let mut results: Vec<aysnmp::types::DeviceStatus> = Vec::new();
+            for task in tasks {
+                match task.await {
+                    Ok(Some(status)) => results.push(status),
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!("task join error: {}", e);
+                    }
+                }
+            }
+
+            // Sort by IP
+            results.sort_by(|a, b| {
+                let a_ip: std::net::IpAddr = a.ip.parse().unwrap_or(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::new(0, 0, 0, 0),
+                ));
+                let b_ip: std::net::IpAddr = b.ip.parse().unwrap_or(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::new(0, 0, 0, 0),
+                ));
+                a_ip.cmp(&b_ip)
+            });
+
+            info!("collected {} results", results.len());
+
+            // Serialize and save
+            match serde_json::to_string_pretty(&results) {
+                Ok(json) => {
+                    match ayurl::put(&output_url).text(json).await {
+                        Ok(_) => {
+                            info!("results written to {}", output_url);
+                        }
+                        Err(e) => {
+                            eprintln!("failed to write output: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("serialization failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
 }
