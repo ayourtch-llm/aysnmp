@@ -3,6 +3,14 @@ name = "aysnmp"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "aysnmp"
+path = "src/main.rs"
+
+[[bin]]
+name = "make-snmp-bootstrap"
+path = "src/bin/make_snmp_bootstrap.rs"
+
 [dependencies]
 oside = { path = "../oside" }
 aycallhome = { path = "../aycallhome" }
