@@ -23,15 +23,20 @@ use crate::walk::varbinds_to_map;
 
 /// Retrieve device status (interfaces, neighbors, system info, serial number)
 /// by performing multiple best-effort SNMP walks inside a single session.
+///
+/// If `sys_name` is `Some(name)`, it is used directly and the SYS_NAME walk
+/// is skipped. If `None`, SYS_NAME is walked as usual.
 pub async fn get_device_interface_status(
     target: &str,
     credential: &SnmpCredential,
+    sys_name: Option<String>,
 ) -> crate::error::Result<DeviceStatus> {
     // The target / credential are cloned into the blocking task.
     let target_owned = target.to_string();
     let credential_owned = credential.clone();
 
     let result = tokio::task::spawn_blocking(move || {
+        let prefetched_sys_name = sys_name;
         // Build the session config using IF_DESCRIPTION as the seed OID.
         let session_config = to_oside_walk_config(
             &target_owned,
@@ -71,7 +76,11 @@ pub async fn get_device_interface_status(
         let lldp_loc_port_map = best_effort_walk(oids::LLDP_LOC_PORT_IF_INDEX);
         let lldp_rem_map = best_effort_walk(oids::LLDP_REM_ENTRY);
         let lldp_man_addr_map = best_effort_walk(oids::LLDP_REM_MAN_ADDR);
-        let sys_name_map = best_effort_walk(oids::SYS_NAME);
+        let sys_name_from_walk = if prefetched_sys_name.is_none() {
+            Some(best_effort_walk(oids::SYS_NAME))
+        } else {
+            None
+        };
         let sys_uptime_map = best_effort_walk(oids::SYS_UPTIME);
         let sys_contact_map = best_effort_walk(oids::SYS_CONTACT);
         let sys_location_map = best_effort_walk(oids::SYS_LOCATION);
@@ -131,7 +140,8 @@ pub async fn get_device_interface_status(
         }
 
         // ── System info ───────────────────────────────────────────────────
-        let sys_name = extract_leaf_string(&sys_name_map);
+        let sys_name = prefetched_sys_name
+            .or_else(|| sys_name_from_walk.as_ref().and_then(extract_leaf_string));
         let sys_uptime = extract_leaf_timeticks(&sys_uptime_map);
         let sys_contact = extract_leaf_string(&sys_contact_map);
         let sys_location = extract_leaf_string(&sys_location_map);
@@ -609,6 +619,8 @@ fn extract_leaf_string(map: &IndexMap<Oid, SnmpValue>) -> Option<String> {
     map.values().next().and_then(|v| {
         if let Some(bytes) = v.as_bytes() {
             Some(bytes_to_display_string(bytes))
+        } else if let SnmpValue::Oid(oid) = v {
+            Some(oid.to_string())
         } else {
             v.as_str()
         }
@@ -1144,5 +1156,34 @@ mod tests {
         )]);
         let result = get_u64_for_index(&map, oids::IF_HIGH_SPEED, 7);
         assert_eq!(result, Some(1000));
+    }
+
+    // ── extract_leaf_string with SnmpValue::Oid ──────────────────────────────
+
+    #[test]
+    fn extract_leaf_string_handles_oid_value() {
+        let map = make_map(vec![(
+            ".1.3.6.1.2.1.1.5.0",
+            SnmpValue::Oid(Oid::new(".1.3.6.1.4.1.9.1.46")),
+        )]);
+        let result = extract_leaf_string(&map);
+        assert_eq!(result, Some(".1.3.6.1.4.1.9.1.46".to_string()));
+    }
+
+    #[test]
+    fn extract_leaf_string_handles_bytes_value() {
+        let map = make_map(vec![(
+            ".1.3.6.1.2.1.1.5.0",
+            SnmpValue::Bytes(b"myrouter".to_vec()),
+        )]);
+        let result = extract_leaf_string(&map);
+        assert_eq!(result, Some("myrouter".to_string()));
+    }
+
+    #[test]
+    fn extract_leaf_string_returns_none_for_empty_map() {
+        let map: IndexMap<Oid, SnmpValue> = IndexMap::new();
+        let result = extract_leaf_string(&map);
+        assert!(result.is_none());
     }
 }

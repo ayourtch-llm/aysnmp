@@ -172,73 +172,80 @@ impl SnmpCredentialProvider for CliCredentialProvider {
 // ─── IP version selection ─────────────────────────────────────────────────────
 
 /// Attempt a SYS_NAME probe against `ip` with the given timeout.
-/// Returns `true` if the probe succeeds, `false` on failure.
-async fn probe_sys_name(ip: &str, version: &SnmpVersion, timeout_ms: u64) -> bool {
+/// Returns `Some(sys_name)` if the probe succeeds (where `sys_name` may be
+/// empty if the value is not a string), `None` on failure.
+async fn probe_sys_name(ip: &str, version: &SnmpVersion, timeout_ms: u64) -> Option<String> {
     let mut cred = SnmpCredential::new(version.clone());
     cred.timeout = Duration::from_millis(timeout_ms);
 
     match snmp_walk(ip, &cred, aysnmp::oids::SYS_NAME).await {
-        Ok(_map) => true,
+        Ok(map) => {
+            // Extract the sysName string from the first entry, if available.
+            let name = map.values().next().and_then(|v| {
+                use aysnmp::types::SnmpValue;
+                match v {
+                    SnmpValue::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                    SnmpValue::Oid(o) => Some(o.to_string()),
+                    SnmpValue::IpAddress(s) => Some(s.clone()),
+                    _ => None,
+                }
+            }).unwrap_or_default();
+            Some(name)
+        }
         Err(e) => {
             warn!(ip = ip, "SYS_NAME probe failed: {}", e);
-            false
+            None
         }
     }
 }
 
-/// Given a device and an IP policy, return the IP to use (or None to skip).
+/// Given a device and an IP policy, return `(ip, sys_name)` to use (or None to skip).
 /// Performs sequential probes as described in spec.
+/// The returned `sys_name` is the value retrieved during the probe.
 async fn select_ip(
     device: &aycallhome::Device,
     ip_policy: &str,
     version: &SnmpVersion,
     start_timeout_ms: u64,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let v4 = device.last_ipv4.as_deref();
     let v6 = device.last_ipv6.as_deref();
 
     match ip_policy {
         "v4-only" => {
             let ip = v4?;
-            // For v4-only, no probe needed for IP selection — just use v4 directly.
-            // (Probe happens implicitly when get_device_interface_status is called)
-            // However, we still probe to confirm reachability per spec.
-            if probe_sys_name(ip, version, start_timeout_ms).await {
-                Some(ip.to_string())
-            } else {
-                None
-            }
+            probe_sys_name(ip, version, start_timeout_ms)
+                .await
+                .map(|name| (ip.to_string(), name))
         }
         "v6-only" => {
             let ip = v6?;
-            if probe_sys_name(ip, version, start_timeout_ms).await {
-                Some(ip.to_string())
-            } else {
-                None
-            }
+            probe_sys_name(ip, version, start_timeout_ms)
+                .await
+                .map(|name| (ip.to_string(), name))
         }
         "prefer-v4" => {
             if let Some(ip4) = v4 {
-                if probe_sys_name(ip4, version, start_timeout_ms).await {
-                    return Some(ip4.to_string());
+                if let Some(name) = probe_sys_name(ip4, version, start_timeout_ms).await {
+                    return Some((ip4.to_string(), name));
                 }
             }
             if let Some(ip6) = v6 {
-                if probe_sys_name(ip6, version, start_timeout_ms).await {
-                    return Some(ip6.to_string());
+                if let Some(name) = probe_sys_name(ip6, version, start_timeout_ms).await {
+                    return Some((ip6.to_string(), name));
                 }
             }
             None
         }
         "prefer-v6" => {
             if let Some(ip6) = v6 {
-                if probe_sys_name(ip6, version, start_timeout_ms).await {
-                    return Some(ip6.to_string());
+                if let Some(name) = probe_sys_name(ip6, version, start_timeout_ms).await {
+                    return Some((ip6.to_string(), name));
                 }
             }
             if let Some(ip4) = v4 {
-                if probe_sys_name(ip4, version, start_timeout_ms).await {
-                    return Some(ip4.to_string());
+                if let Some(name) = probe_sys_name(ip4, version, start_timeout_ms).await {
+                    return Some((ip4.to_string(), name));
                 }
             }
             None
@@ -246,11 +253,9 @@ async fn select_ip(
         other => {
             warn!("unknown ip-policy '{}', treating as v4-only", other);
             let ip = v4?;
-            if probe_sys_name(ip, version, start_timeout_ms).await {
-                Some(ip.to_string())
-            } else {
-                None
-            }
+            probe_sys_name(ip, version, start_timeout_ms)
+                .await
+                .map(|name| (ip.to_string(), name))
         }
     }
 }
@@ -286,7 +291,7 @@ async fn main() {
             let version = creds.to_snmp_version();
             let credential = SnmpCredential::new(version);
 
-            match get_device_interface_status(&target, &credential).await {
+            match get_device_interface_status(&target, &credential, None).await {
                 Ok(status) => {
                     let json = serde_json::to_string_pretty(&status)
                         .expect("serialization failed");
@@ -417,17 +422,18 @@ async fn main() {
                 let task = tokio::spawn(async move {
                     let _permit = sem.acquire().await.expect("semaphore closed");
 
-                    // Select IP with probing
-                    let ip = match select_ip(&device, &policy, &ver, start_to).await {
-                        Some(ip) => ip,
-                        None => {
-                            warn!(
-                                serial = %device.serial,
-                                "no reachable IP found, skipping"
-                            );
-                            return None;
-                        }
-                    };
+                    // Select IP with probing; probe also retrieves sysName.
+                    let (ip, probed_sys_name) =
+                        match select_ip(&device, &policy, &ver, start_to).await {
+                            Some(pair) => pair,
+                            None => {
+                                warn!(
+                                    serial = %device.serial,
+                                    "no reachable IP found, skipping"
+                                );
+                                return None;
+                            }
+                        };
 
                     // Get credential (with correct main timeout)
                     let credential = match prov.get_snmp_credential(&ip) {
@@ -441,7 +447,14 @@ async fn main() {
                         }
                     };
 
-                    match get_device_interface_status(&ip, &credential).await {
+                    // Pass the probed sysName to avoid re-walking it.
+                    let sys_name_opt = if probed_sys_name.is_empty() {
+                        None
+                    } else {
+                        Some(probed_sys_name)
+                    };
+
+                    match get_device_interface_status(&ip, &credential, sys_name_opt).await {
                         Ok(status) => {
                             info!(ip = %ip, "polled successfully");
                             Some(status)

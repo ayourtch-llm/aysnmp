@@ -326,6 +326,7 @@ which is equivalent to a GET.
 pub async fn get_device_interface_status(
     target: &str,
     credential: &SnmpCredential,
+    sys_name: Option<String>,  // pre-fetched from probe, if available
 ) -> Result<DeviceStatus>
 ```
 
@@ -360,10 +361,10 @@ Steps:
 5. Walk LLDP management address table (`LLDP_REM_MAN_ADDR`) — the IP
    address is encoded in the OID suffix, not the value. Parse address
    subtype (1=IPv4, 2=IPv6) and address bytes from the OID index.
-6. Walk system OIDs (`SYS_NAME`, `SYS_UPTIME`, `SYS_CONTACT`,
-   `SYS_LOCATION`, `SYS_DESCRIPTION`) — single-value leaf walks.
-   (The probe also retrieves `SYS_NAME` but that value is discarded;
-   this function re-walks it to keep the API self-contained.)
+6. Walk system OIDs (`SYS_UPTIME`, `SYS_CONTACT`, `SYS_LOCATION`,
+   `SYS_DESCRIPTION`) — single-value leaf walks. For `SYS_NAME`: if
+   `sys_name` is `Some(name)`, use it directly and skip the walk;
+   otherwise walk `SYS_NAME` as usual.
 7. Walk chassis ID from both `SYS_CHASSIS_ID` (Cisco-proprietary) and
    `LLDP_LOC_CHASSIS_ID` (vendor-neutral). Use whichever returns a
    non-empty value; if both return data, keep both (Cisco-specific in
