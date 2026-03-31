@@ -24,7 +24,8 @@ devices can be polled concurrently via tokio tasks. The outer orchestration
 ### Dependencies
 
 - **oside** (local path `../oside`): `OsideSnmpSession`, `SnmpWalkConfig`,
-  `SnmpVersion`, `SnmpVarBind`, `SnmpValue`, protocol macros.
+  `SnmpVersion`, `SnmpVarBind`, protocol macros. oside types are used
+  internally only and never exposed in the public API.
 - **aycallhome** (local path `../aycallhome`): `Device` struct — used as the
   input format. Devices are identified by `last_ipv4` / `last_ipv6` fields.
 - **ayurl** (local path or via aycallhome): URL-based I/O (`ayurl::get()`,
@@ -35,6 +36,97 @@ devices can be polled concurrently via tokio tasks. The outer orchestration
 - **serde / serde_json**: serialization of input and output data.
 - **tracing**: logging (same conventions as aycallhome — `info!` for normal
   operations, `warn!` for errors).
+- **thiserror**: custom error types (same pattern as other ay* crates).
+
+### Error Handling
+
+Uses `thiserror` with a custom error enum and type alias, following the
+pattern used across the ay* crate family:
+
+```rust
+#[derive(Debug, thiserror::Error)]
+pub enum AysnmpError {
+    #[error("SNMP walk failed for {target}: {message}")]
+    WalkFailed { target: String, message: String },
+
+    #[error("No results from walk on {target} OID {oid}")]
+    EmptyWalkResult { target: String, oid: String },
+
+    #[error("Session creation failed: {0}")]
+    SessionError(String),
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Task join error: {0}")]
+    JoinError(#[from] tokio::task::JoinError),
+
+    // ... additional variants as needed
+}
+
+pub type Result<T> = std::result::Result<T, AysnmpError>;
+```
+
+---
+
+## Public Types
+
+aysnmp defines its own types for OIDs and SNMP values. oside-specific types
+(`Value<T>`, `BerOid`, oside's `SnmpValue`) are never exposed in the public
+API — conversion happens at the internal boundary.
+
+### Oid
+
+```rust
+/// An SNMP Object Identifier, stored as a dotted-decimal string.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Oid(String);
+
+impl Oid {
+    pub fn new(s: &str) -> Self;
+    pub fn as_str(&self) -> &str;
+    /// Returns the trailing suffix after stripping a prefix OID.
+    /// e.g., Oid(".1.3.6.1.2.1.2.2.1.2.5").strip_prefix(".1.3.6.1.2.1.2.2.1.2") => Some("5")
+    pub fn strip_prefix(&self, prefix: &str) -> Option<String>;
+}
+
+impl Display for Oid { /* dotted decimal */ }
+impl From<&str> for Oid { /* wraps string */ }
+```
+
+Internally converts to/from oside's `BerOid` via `Value::Set(BerOid)`.
+
+### SnmpValue
+
+```rust
+/// An SNMP value with oside internals hidden.
+/// All public data types derive Serialize and Deserialize for JSON output.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SnmpValue {
+    Integer(i64),
+    String(String),          // OctetString, lossy UTF-8 converted at boundary
+    Oid(Oid),
+    IpAddress(String),       // dotted decimal
+    Counter32(u32),
+    Counter64(u64),
+    Gauge(u32),
+    TimeTicks(u64),          // stored as milliseconds
+    Opaque(Vec<u8>),
+    Null,
+}
+
+impl Display for SnmpValue { /* human-readable */ }
+```
+
+**Conversion from oside's SnmpValue:**
+- `oside::SnmpValue::OctetString(bytes)` → `SnmpValue::String(String::from_utf8_lossy)`
+- `oside::SnmpValue::TimeTicks(centisecs)` → `SnmpValue::TimeTicks(centisecs as u64 * 10)`
+- `oside::SnmpValue::NoSuchObject`, `NoSuchInstance` → logged as `warn!`, entry skipped
+- `oside::SnmpValue::EndOfMibView` → walk terminates normally (not an error)
+- Other variants map directly by name.
+
+Extraction from oside's `Value<T>` wrapper: match on `Value::Set(inner)`,
+treat other variants (`Auto`, `Random`, `Func`) as errors.
 
 ---
 
@@ -44,6 +136,7 @@ devices can be polled concurrently via tokio tasks. The outer orchestration
 
 ```rust
 /// SNMP credentials for a device.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SnmpCredential {
     pub version: SnmpVersion,  // V2c(community) or V3 { user, auth, priv, ... }
     pub port: u16,             // default 161
@@ -53,16 +146,18 @@ pub struct SnmpCredential {
 }
 
 /// Trait for looking up SNMP credentials per device.
-/// Implementations can cache credentials internally via &mut self.
-pub trait SnmpCredentialProvider {
-    fn get_snmp_credential(&mut self, target: &str) -> SnmpCredential;
+/// Uses &self — implementations that need caching should use interior
+/// mutability (e.g., RwLock<HashMap<String, SnmpCredential>>).
+/// Must be Send + Sync for use across tokio tasks in bulk mode.
+pub trait SnmpCredentialProvider: Send + Sync {
+    fn get_snmp_credential(&self, target: &str) -> SnmpCredential;
 }
 ```
 
-The `SnmpCredentialProvider` is called per-device (or per-session). The `&mut self`
-allows implementations to cache credentials so that repeated requests to the
-same device reuse previously retrieved credentials. The `target` argument is the
-device IP address.
+The `SnmpCredentialProvider` is called per-device (or per-session). The
+`target` argument is the device IP address. Implementations can cache
+credentials internally using interior mutability so that repeated requests
+to the same device reuse previously retrieved credentials.
 
 ### Core Functions
 
@@ -73,14 +168,20 @@ pub async fn snmp_walk(
     target: &str,
     credential: &SnmpCredential,
     oid: &str,
-) -> Result<IndexMap<String, SnmpValue>>
+) -> Result<IndexMap<Oid, SnmpValue>>
 ```
 
 Performs an SNMP walk starting at `oid`. Returns an order-preserving map keyed
-by the full OID of each result. Internally creates an `OsideSnmpSession` with
-a `SnmpWalkConfig` derived from `target` + `credential`, runs `session.walk(oid)`
-inside `spawn_blocking`, and converts the resulting `Vec<SnmpVarBind>` into an
-`IndexMap<String, SnmpValue>`.
+by the full OID of each result, containing only real values.
+
+Internally creates an `OsideSnmpSession` with a `SnmpWalkConfig` derived from
+`target` + `credential`, runs `session.walk(oid)` inside `spawn_blocking`,
+and converts the resulting `Vec<SnmpVarBind>` into `IndexMap<Oid, SnmpValue>`.
+
+**Sentinel handling:**
+- `EndOfMibView` → walk terminates normally.
+- `NoSuchObject` / `NoSuchInstance` → logged as `warn!`, entry skipped.
+- If the walk produces zero real values, returns `AysnmpError::EmptyWalkResult`.
 
 There is no separate `snmp_get` — walking a leaf OID returns a single entry,
 which is equivalent to a GET.
@@ -97,27 +198,82 @@ pub async fn get_device_interface_status(
 Performs multiple SNMP walks and correlates the results by ifIndex to produce
 a unified per-interface view. Steps:
 
-1. Walk `ifDescription` to build `ifIndex -> ifName` mapping.
-2. Walk `ifOperationalState`, `CRC_ERRORS`, `ifSpeedMbps` — map results back
-   to interface name via ifIndex.
-3. Walk CDP neighbor table — indexed as `cdpCacheIfIndex.cdpCacheDeviceIndex`,
-   extract ifIndex from the OID suffix.
-4. Walk LLDP neighbor table — indexed by `lldpRemLocalPortNum.lldpRemIndex`,
-   correlate to ifIndex.
-5. Walk system OIDs (sysName, sysUptime, sysContact, sysLocation,
-   sysDescription, sysChassisID) — single-value leaf walks.
+1. Walk `IF_DESCRIPTION` to build `ifIndex → ifName` mapping.
+2. Walk `IF_OPER_STATUS`, `LOC_IF_INPUT_CRC`, `LOC_IF_OUTPUT_QUEUE_DROPS`,
+   `IF_HIGH_SPEED` — map results back to interface name via ifIndex.
+3. Walk CDP neighbor table (`CDP_CACHE_ENTRY`) — indexed as
+   `cdpCacheIfIndex.cdpCacheDeviceIndex`. Parse column number from OID to
+   determine field. See CDP Field Mapping below.
+4. Walk LLDP local port table (`LLDP_LOC_PORT_IF_INDEX`) to build
+   `localPortNum → ifIndex` mapping. Then walk LLDP remote table
+   (`LLDP_REM_ENTRY`) — indexed as `(timeMark, localPortNum, remIndex)`.
+   Parse column number from OID. See LLDP Field Mapping below.
+5. Walk LLDP management address table (`LLDP_REM_MAN_ADDR`) — the IP
+   address is encoded in the OID suffix, not the value. Parse address
+   subtype (1=IPv4, 2=IPv6) and address bytes from the OID index.
+6. Walk system OIDs (`SYS_NAME`, `SYS_UPTIME`, `SYS_CONTACT`,
+   `SYS_LOCATION`, `SYS_DESCRIPTION`) — single-value leaf walks.
+7. Walk chassis ID from both `SYS_CHASSIS_ID` (Cisco-proprietary) and
+   `LLDP_LOC_CHASSIS_ID` (vendor-neutral). Use whichever returns a
+   non-empty value; if both return data, keep both (Cisco-specific in
+   `chassis_id`, LLDP in `lldp_chassis_id`).
+8. Walk `ENT_PHYSICAL_SERIAL_NUM` to retrieve the device serial number
+   (chassis serial is typically at index `.1`).
+
+---
+
+## CDP Field Mapping
+
+A single walk on `CDP_CACHE_ENTRY` (`.1.3.6.1.4.1.9.9.23.1.2.1.1`) returns
+all columns. The column number is extracted from the OID to determine the
+field. Index structure: `<column>.<ifIndex>.<deviceIndex>`.
+
+| Column | CDP MIB Name         | Neighbor field     |
+|--------|----------------------|--------------------|
+| .4     | cdpCacheAddress      | `ip_address`       |
+| .6     | cdpCacheDeviceId     | `device_id`        |
+| .7     | cdpCacheDevicePort   | `port_id`          |
+| .8     | cdpCachePlatform     | `platform`         |
+
+Fields not available from CDP: `system_name` → None, `system_description` → None.
+
+## LLDP Field Mapping
+
+A single walk on `LLDP_REM_ENTRY` (`.1.0.8802.1.1.2.1.4.1.1`) returns all
+columns. Index structure: `<column>.<timeMark>.<localPortNum>.<remIndex>`.
+
+The `localPortNum` is NOT necessarily equal to `ifIndex`. Walk
+`LLDP_LOC_PORT_IF_INDEX` (`.1.0.8802.1.1.2.1.3.7.1.3`) first to build
+the `localPortNum → ifIndex` mapping.
+
+| Column | LLDP MIB Name          | Neighbor field         |
+|--------|------------------------|------------------------|
+| .5     | lldpRemChassisId       | `device_id`            |
+| .7     | lldpRemPortId          | `port_id`              |
+| .9     | lldpRemSysName         | `system_name`          |
+| .10    | lldpRemSysDesc         | `system_description`   |
+
+Fields not available from LLDP: `platform` → None.
+
+**LLDP Management Address (`ip_address`):** Walked separately from
+`LLDP_REM_MAN_ADDR` (`.1.0.8802.1.1.2.1.4.2.1.4`). The IP address is
+encoded in the OID suffix, not the value. Index structure:
+`<timeMark>.<localPortNum>.<remIndex>.<addrSubtype>.<addrLen>.<addr bytes...>`.
+Address subtype: 1 = IPv4 (4 bytes follow), 2 = IPv6 (16 bytes follow).
 
 ---
 
 ## Data Types
 
+All public data types derive `Serialize` and `Deserialize` for JSON I/O.
+
 ### DeviceStatus
 
 ```rust
-/// Complete status for a single device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceStatus {
     pub ip: String,
-    pub serial: String,
+    pub serial: Option<String>,           // from entPhysicalSerialNum walk
     pub system: SystemInfo,
     pub interfaces: IndexMap<String, InterfaceStatus>,  // keyed by ifName
 }
@@ -126,23 +282,45 @@ pub struct DeviceStatus {
 ### SystemInfo
 
 ```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemInfo {
     pub sys_name: Option<String>,
-    pub sys_uptime: Option<u32>,         // TimeTicks
+    pub sys_uptime: Option<u64>,          // milliseconds (converted from TimeTicks)
     pub sys_contact: Option<String>,
     pub sys_location: Option<String>,
     pub sys_description: Option<String>,
-    pub chassis_id: Option<String>,
+    pub chassis_id: Option<String>,       // from SYS_CHASSIS_ID (Cisco) or LLDP_LOC_CHASSIS_ID
+    pub lldp_chassis_id: Option<String>,  // from LLDP_LOC_CHASSIS_ID (vendor-neutral)
 }
+```
+
+### OperStatus
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OperStatus {
+    Up,              // 1
+    Down,            // 2
+    Testing,         // 3
+    Unknown,         // 4
+    Dormant,         // 5
+    NotPresent,      // 6
+    LowerLayerDown,  // 7
+}
+
+impl Display for OperStatus { /* "up", "down", etc. */ }
+impl From<i64> for OperStatus { /* integer mapping */ }
 ```
 
 ### InterfaceStatus
 
 ```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterfaceStatus {
-    pub oper_status: Option<String>,     // "up" / "down" / etc.
+    pub oper_status: Option<OperStatus>,
     pub speed_mbps: Option<u64>,
     pub crc_errors: Option<u64>,
+    pub output_drops: Option<u64>,
     pub neighbors: Vec<Neighbor>,
 }
 ```
@@ -150,6 +328,7 @@ pub struct InterfaceStatus {
 ### Neighbor (CDP + LLDP unified)
 
 ```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum NeighborSource {
     Cdp,
     Lldp,
@@ -157,14 +336,15 @@ pub enum NeighborSource {
 
 /// Unified neighbor record — superset of CDP and LLDP fields.
 /// Fields not available from a given protocol are None.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Neighbor {
     pub source: NeighborSource,
-    pub device_id: Option<String>,
-    pub port_id: Option<String>,
-    pub platform: Option<String>,
-    pub ip_address: Option<String>,
-    pub system_name: Option<String>,
-    pub system_description: Option<String>,
+    pub device_id: Option<String>,            // CDP: cdpCacheDeviceId, LLDP: lldpRemChassisId
+    pub port_id: Option<String>,              // CDP: cdpCacheDevicePort, LLDP: lldpRemPortId
+    pub platform: Option<String>,             // CDP: cdpCachePlatform, LLDP: None
+    pub ip_address: Option<String>,           // CDP: cdpCacheAddress, LLDP: lldpRemManAddr (from OID suffix)
+    pub system_name: Option<String>,          // CDP: None, LLDP: lldpRemSysName
+    pub system_description: Option<String>,   // CDP: None, LLDP: lldpRemSysDesc
 }
 ```
 
@@ -176,65 +356,75 @@ All OIDs are defined as named constants for use with `snmp_walk`. Only the
 subset needed by `get_device_interface_status` is wired into that function;
 the rest are available for direct `snmp_walk` calls.
 
+Constants are named according to their MIB names.
+
 ### System
 
-| Constant              | OID                              |
-|-----------------------|----------------------------------|
-| SYS_DESCRIPTION       | .1.3.6.1.2.1.1.1                |
-| SYS_UPTIME            | .1.3.6.1.2.1.1.3                |
-| SYS_CONTACT           | .1.3.6.1.2.1.1.4                |
-| SYS_NAME              | .1.3.6.1.2.1.1.5                |
-| SYS_LOCATION          | .1.3.6.1.2.1.1.6                |
-| SYS_CHASSIS_ID        | .1.3.6.1.4.1.9.3.6.3            |
+| Constant              | OID                              | Notes |
+|-----------------------|----------------------------------|-------|
+| SYS_DESCRIPTION       | .1.3.6.1.2.1.1.1                | sysDescr |
+| SYS_UPTIME            | .1.3.6.1.2.1.1.3                | sysUpTime |
+| SYS_CONTACT           | .1.3.6.1.2.1.1.4                | sysContact |
+| SYS_NAME              | .1.3.6.1.2.1.1.5                | sysName |
+| SYS_LOCATION          | .1.3.6.1.2.1.1.6                | sysLocation |
+| SYS_CHASSIS_ID        | .1.3.6.1.4.1.9.3.6.3            | Cisco-proprietary; None on non-Cisco devices |
+
+### Entity
+
+| Constant                  | OID                              | Notes |
+|---------------------------|----------------------------------|-------|
+| ENT_PHYSICAL_SERIAL_NUM   | .1.3.6.1.2.1.47.1.1.1.1.11     | entPhysicalSerialNum; chassis at index .1 |
 
 ### Interfaces
 
-| Constant              | OID                              |
-|-----------------------|----------------------------------|
-| IF_ENTRY              | .1.3.6.1.2.1.2.2.1              |
-| IF_INDEX              | .1.3.6.1.2.1.2.2.1.1            |
-| IF_DESCRIPTION        | .1.3.6.1.2.1.2.2.1.2            |
-| IF_OPER_STATUS        | .1.3.6.1.2.1.2.2.1.8            |
-| IF_IN_OCTETS          | .1.3.6.1.2.1.2.2.1.10           |
-| IF_OUT_OCTETS         | .1.3.6.1.2.1.2.2.1.16           |
-| IF_IN_PACKETS         | .1.3.6.1.2.1.2.2.1.11           |
-| IF_OUT_PACKETS        | .1.3.6.1.2.1.2.2.1.17           |
-| IF_SPEED_MBPS         | .1.3.6.1.2.1.31.1.1.1.15        |
-| IF_OUTPUT_DROPS       | .1.3.6.1.4.1.9.2.2.1.1.12       |
+| Constant              | OID                              | Notes |
+|-----------------------|----------------------------------|-------|
+| IF_ENTRY              | .1.3.6.1.2.1.2.2.1              | ifEntry |
+| IF_INDEX              | .1.3.6.1.2.1.2.2.1.1            | ifIndex |
+| IF_DESCRIPTION        | .1.3.6.1.2.1.2.2.1.2            | ifDescr |
+| IF_OPER_STATUS        | .1.3.6.1.2.1.2.2.1.8            | ifOperStatus |
+| IF_IN_OCTETS          | .1.3.6.1.2.1.2.2.1.10           | ifInOctets |
+| IF_OUT_OCTETS         | .1.3.6.1.2.1.2.2.1.16           | ifOutOctets |
+| IF_IN_PACKETS         | .1.3.6.1.2.1.2.2.1.11           | ifInUcastPkts |
+| IF_OUT_PACKETS        | .1.3.6.1.2.1.2.2.1.17           | ifOutUcastPkts |
+| IF_HIGH_SPEED         | .1.3.6.1.2.1.31.1.1.1.15        | ifHighSpeed (Mbps) |
 
 ### HC Interface Counters
 
-| Constant              | OID                              |
-|-----------------------|----------------------------------|
-| IF_HC_IN_OCTETS       | .1.3.6.1.2.1.31.1.1.1.6         |
-| IF_HC_OUT_OCTETS      | .1.3.6.1.2.1.31.1.1.1.10        |
-| IF_HC_IN_UCAST_PKTS   | .1.3.6.1.2.1.31.1.1.1.7        |
-| IF_HC_OUT_UCAST_PKTS  | .1.3.6.1.2.1.31.1.1.1.11       |
-| IF_HIGH_SPEED         | .1.3.6.1.2.1.31.1.1.1.15        |
+| Constant              | OID                              | Notes |
+|-----------------------|----------------------------------|-------|
+| IF_HC_IN_OCTETS       | .1.3.6.1.2.1.31.1.1.1.6         | ifHCInOctets |
+| IF_HC_OUT_OCTETS      | .1.3.6.1.2.1.31.1.1.1.10        | ifHCOutOctets |
+| IF_HC_IN_UCAST_PKTS   | .1.3.6.1.2.1.31.1.1.1.7        | ifHCInUcastPkts |
+| IF_HC_OUT_UCAST_PKTS  | .1.3.6.1.2.1.31.1.1.1.11       | ifHCOutUcastPkts |
 
-### CRC Errors
+### Cisco Local Interface (proprietary)
 
-| Constant              | OID                              |
-|-----------------------|----------------------------------|
-| CRC_ERRORS            | .1.3.6.1.4.1.9.2.2.1.1.12       |
+| Constant                    | OID                              | Notes |
+|-----------------------------|----------------------------------|-------|
+| LOC_IF_INPUT_CRC            | .1.3.6.1.4.1.9.2.2.1.1.6       | locIfInputCRC |
+| LOC_IF_OUTPUT_QUEUE_DROPS   | .1.3.6.1.4.1.9.2.2.1.1.12      | locIfOutputQueueDrops |
 
 ### CDP
 
-| Constant              | OID                              |
-|-----------------------|----------------------------------|
-| CDP_NEIGHBORS         | .1.3.6.1.4.1.9.9.23.1.2.1.1     |
-| CDP_IF_INDEX          | .1.3.6.1.4.1.9.9.23.1.1.1.1.6   |
+| Constant              | OID                              | Notes |
+|-----------------------|----------------------------------|-------|
+| CDP_CACHE_ENTRY       | .1.3.6.1.4.1.9.9.23.1.2.1.1     | Walk parent; parse column from OID |
+| CDP_IF_INDEX          | .1.3.6.1.4.1.9.9.23.1.1.1.1.6   | cdpInterfaceIfIndex |
 
 ### LLDP
 
-| Constant              | OID                              |
-|-----------------------|----------------------------------|
-| LLDP_REM_SYS_NAME     | .1.0.8802.1.1.2.1.4.1.1.9       |
-| LLDP_REM_SYS_DESC     | .1.0.8802.1.1.2.1.4.1.1.10      |
-| LLDP_REM_PORT_ID       | .1.0.8802.1.1.2.1.4.1.1.7      |
-| LLDP_REM_PORT_DESC     | .1.0.8802.1.1.2.1.4.1.1.8      |
-| LLDP_REM_CHASSIS_ID    | .1.0.8802.1.1.2.1.4.1.1.5      |
-| LLDP_REM_MAN_ADDR      | .1.0.8802.1.1.2.1.4.2.1.4      |
+| Constant                  | OID                              | Notes |
+|---------------------------|----------------------------------|-------|
+| LLDP_LOC_PORT_IF_INDEX    | .1.0.8802.1.1.2.1.3.7.1.3       | localPortNum → ifIndex mapping |
+| LLDP_LOC_CHASSIS_ID       | .1.0.8802.1.1.2.1.3.2.0         | Vendor-neutral chassis ID |
+| LLDP_REM_ENTRY            | .1.0.8802.1.1.2.1.4.1.1         | Walk parent; parse column from OID |
+| LLDP_REM_CHASSIS_ID       | .1.0.8802.1.1.2.1.4.1.1.5       | Column .5 |
+| LLDP_REM_PORT_ID          | .1.0.8802.1.1.2.1.4.1.1.7       | Column .7 |
+| LLDP_REM_PORT_DESC        | .1.0.8802.1.1.2.1.4.1.1.8       | Column .8 |
+| LLDP_REM_SYS_NAME         | .1.0.8802.1.1.2.1.4.1.1.9       | Column .9 |
+| LLDP_REM_SYS_DESC         | .1.0.8802.1.1.2.1.4.1.1.10      | Column .10 |
+| LLDP_REM_MAN_ADDR         | .1.0.8802.1.1.2.1.4.2.1.4       | IP in OID suffix; see LLDP Field Mapping |
 
 ### ARP and MAC
 
@@ -304,11 +494,25 @@ output — JSON `Vec<Device>`). The `Device` struct is imported from
 
 Multiple source URLs can be provided (same `--source-url` flag, repeated).
 
+### IP Version Selection Policy
+
+When a device has both `last_ipv4` and `last_ipv6`, the selection policy
+determines which to try first:
+
+- **prefer-v6** (default): Try IPv6 first. If no response within 100ms,
+  also try IPv4. Use whichever responds first.
+- **prefer-v4**: Try IPv4 first. If no response within 100ms, also try
+  IPv6. Use whichever responds first.
+- **v6-only**: Only try IPv6. Skip devices with no `last_ipv6`.
+- **v4-only**: Only try IPv4. Skip devices with no `last_ipv4`.
+
+Configurable via `--ip-policy <prefer-v6|prefer-v4|v6-only|v4-only>`.
+
 ### SNMP Credentials
 
 Credentials are supplied via CLI arguments (community string for v2c, or
 user/auth/priv for v3). The CLI implements `SnmpCredentialProvider` with
-a built-in cache keyed by device IP.
+a built-in cache (using `RwLock<HashMap>`) keyed by device IP.
 
 ### Commands / Modes
 
@@ -328,7 +532,8 @@ aysnmp status --target <IP> --community <str>
 aysnmp bulk --source-url <URL> [--source-url <URL> ...] \
             --output-url <URL> \
             --community <str> \
-            [--parallel <N>]
+            [--parallel <N>] \
+            [--ip-policy <prefer-v6|prefer-v4|v6-only|v4-only>]
 ```
 
 SNMPv3 arguments (`--v3-user`, `--v3-auth-algo`, `--v3-auth-pass`,
