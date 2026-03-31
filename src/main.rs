@@ -113,7 +113,7 @@ enum Commands {
         parallel: usize,
 
         /// IP version selection policy (v4-only, prefer-v4, prefer-v6, v6-only)
-        #[arg(long, default_value = "v4-only")]
+        #[arg(long, default_value = "prefer-v6")]
         ip_policy: String,
 
         /// Timeout (ms) for the initial SYS_NAME probe
@@ -342,24 +342,63 @@ async fn main() {
 
             info!("total devices loaded: {}", all_devices.len());
 
-            // ── Deduplicate: for each device, determine the candidate IP,
-            //    then keep only the most-recently-seen entry per IP. ──────────
-            // We first do a pass to get candidate IPs, then deduplicate.
-            // "Most recent last_seen wins" per spec.
-            // Since we just need the Device (ip selection happens later),
-            // deduplicate by serial (or by last_ipv4/last_ipv6) keeping
-            // the most recently seen entry.
-            let mut by_serial: HashMap<String, aycallhome::Device> = HashMap::new();
+            // ── Deduplicate by target IP address (after IP version selection).
+            //    Per spec: determine candidate IP for each device based on
+            //    ip_policy, skip devices with no matching IP, then keep the
+            //    entry with the most recent last_seen timestamp for the
+            //    selected address family. ─────────────────────────────────────
+
+            /// Determine the candidate IP for a device based on the policy,
+            /// without probing. Returns (ip, is_v4) or None if no IP is available.
+            fn candidate_ip(
+                device: &aycallhome::Device,
+                ip_policy: &str,
+            ) -> Option<(String, bool)> {
+                let v4 = device.last_ipv4.as_deref();
+                let v6 = device.last_ipv6.as_deref();
+                match ip_policy {
+                    "v4-only" => v4.map(|ip| (ip.to_string(), true)),
+                    "v6-only" => v6.map(|ip| (ip.to_string(), false)),
+                    "prefer-v4" => {
+                        if let Some(ip) = v4 {
+                            Some((ip.to_string(), true))
+                        } else {
+                            v6.map(|ip| (ip.to_string(), false))
+                        }
+                    }
+                    "prefer-v6" | _ => {
+                        if let Some(ip) = v6 {
+                            Some((ip.to_string(), false))
+                        } else {
+                            v4.map(|ip| (ip.to_string(), true))
+                        }
+                    }
+                }
+            }
+
+            // Deduplicate: key = candidate IP, value = (device, last_seen_for_family)
+            let mut by_ip: HashMap<String, aycallhome::Device> = HashMap::new();
             for device in all_devices {
-                let serial = device.serial.clone();
-                let entry = by_serial.entry(serial).or_insert_with(|| device.clone());
-                // Keep the one with the most recent last_seen
-                if device.last_seen() > entry.last_seen() {
+                let Some((ip, is_v4)) = candidate_ip(&device, &ip_policy) else {
+                    continue;
+                };
+                let new_ts = if is_v4 {
+                    device.last_seen_ipv4
+                } else {
+                    device.last_seen_ipv6
+                };
+                let entry = by_ip.entry(ip).or_insert_with(|| device.clone());
+                let existing_ts = if is_v4 {
+                    entry.last_seen_ipv4
+                } else {
+                    entry.last_seen_ipv6
+                };
+                if new_ts > existing_ts {
                     *entry = device;
                 }
             }
 
-            let devices: Vec<aycallhome::Device> = by_serial.into_values().collect();
+            let devices: Vec<aycallhome::Device> = by_ip.into_values().collect();
             info!("after deduplication: {} unique devices", devices.len());
 
             // ── Poll all devices in parallel with semaphore ───────────────────

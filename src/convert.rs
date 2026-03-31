@@ -43,10 +43,13 @@ pub fn convert_snmp_value(oside_val: &OsideSnmpValue) -> Option<SnmpValue> {
 /// Convert an oside `SnmpVarBind` into an `(Oid, SnmpValue)` pair.
 ///
 /// Both `name` and `value` fields are wrapped in `Value<T>`. Only
-/// `Value::Set(inner)` is accepted; any other variant returns an error.
+/// `Value::Set(inner)` is accepted for the OID; any other variant returns an
+/// `Err`. Sentinel SNMP values (`NoSuchObject`, `NoSuchInstance`,
+/// `EndOfMibView`, `Unknown`) return `Ok(None)` — the caller should log and
+/// skip these entries.
 pub fn convert_varbind(
     vb: &SnmpVarBind,
-) -> Result<(Oid, SnmpValue), AysnmpError> {
+) -> Result<Option<(Oid, SnmpValue)>, AysnmpError> {
     // Unwrap the OID
     let ber_oid = match &vb.name {
         Value::Set(oid) => oid,
@@ -70,11 +73,13 @@ pub fn convert_varbind(
         }
     };
 
-    let snmp_val = convert_snmp_value(oside_val).ok_or_else(|| {
-        AysnmpError::UnsupportedValue(format!("{:?}", oside_val))
-    })?;
+    // Sentinels return None (caller logs and skips)
+    let snmp_val = match convert_snmp_value(oside_val) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
 
-    Ok((oid, snmp_val))
+    Ok(Some((oid, snmp_val)))
 }
 
 /// Build an oside `SnmpWalkConfig` from aysnmp types.
@@ -263,7 +268,9 @@ mod tests {
         };
         let result = convert_varbind(&vb);
         assert!(result.is_ok());
-        let (oid, val) = result.unwrap();
+        let inner = result.unwrap();
+        assert!(inner.is_some());
+        let (oid, val) = inner.unwrap();
         assert_eq!(oid.as_str(), ".1.3.6.1.2.1.1.5.0");
         assert!(matches!(val, SnmpValue::Integer(42)));
     }
@@ -293,15 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn convert_varbind_sentinel_value_returns_error() {
-        // NoSuchObject in the value field should yield an error via convert_snmp_value None
+    fn convert_varbind_sentinel_value_returns_none() {
+        // NoSuchObject in the value field should yield Ok(None) — not an error
         let vb = SnmpVarBind {
             _bind_tag_len: Value::Auto,
             name: Value::Set(BerOid::from(".1.3.6.1")),
             value: Value::Set(OsideSnmpValue::NoSuchObject),
         };
         let result = convert_varbind(&vb);
-        assert!(result.is_err());
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_none());
     }
 
     // ── to_oside_version ──────────────────────────────────────────────────

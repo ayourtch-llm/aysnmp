@@ -220,10 +220,33 @@ fn get_u64_for_index(
             return Some(v);
         }
         if let Some(v) = value.as_i64() {
-            return Some(v as u64);
+            if v >= 0 {
+                return Some(v as u64);
+            }
         }
     }
     None
+}
+
+/// Convert raw bytes to a display string.
+///
+/// If all bytes are printable ASCII (0x20–0x7E), returns the bytes as a UTF-8
+/// string. Otherwise (e.g. a raw MAC address), formats as colon-separated hex
+/// (e.g. "00:11:22:33:44:55"). Empty input returns an empty string.
+pub(crate) fn bytes_to_display_string(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.iter().all(|&b| b >= 0x20 && b <= 0x7E) {
+        // Safe: all bytes are printable ASCII, which is valid UTF-8
+        String::from_utf8(bytes.to_vec()).unwrap_or_default()
+    } else {
+        bytes
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
 }
 
 /// Decode raw address bytes to a human-readable IP string.
@@ -302,12 +325,18 @@ pub(crate) fn parse_cdp_neighbors(
                     }
                 }
                 6 => {
-                    // cdpCacheDeviceId
-                    entry.device_id = value.as_str();
+                    // cdpCacheDeviceId (usually ASCII, but may be binary on some platforms)
+                    entry.device_id = value
+                        .as_bytes()
+                        .map(bytes_to_display_string)
+                        .or_else(|| value.as_str());
                 }
                 7 => {
-                    // cdpCacheDevicePort
-                    entry.port_id = value.as_str();
+                    // cdpCacheDevicePort (usually ASCII, but may be binary on some platforms)
+                    entry.port_id = value
+                        .as_bytes()
+                        .map(bytes_to_display_string)
+                        .or_else(|| value.as_str());
                 }
                 8 => {
                     // cdpCachePlatform
@@ -423,12 +452,18 @@ pub(crate) fn parse_lldp_neighbors(
 
             match column {
                 5 => {
-                    // lldpRemChassisId → device_id
-                    entry.device_id = value.as_str();
+                    // lldpRemChassisId → device_id (may be raw binary, e.g. MAC bytes)
+                    entry.device_id = value
+                        .as_bytes()
+                        .map(bytes_to_display_string)
+                        .or_else(|| value.as_str());
                 }
                 7 => {
-                    // lldpRemPortId → port_id
-                    entry.port_id = value.as_str();
+                    // lldpRemPortId → port_id (may be raw binary on some platforms)
+                    entry.port_id = value
+                        .as_bytes()
+                        .map(bytes_to_display_string)
+                        .or_else(|| value.as_str());
                 }
                 9 => {
                     // lldpRemSysName → system_name
@@ -568,8 +603,16 @@ struct LldpPartial {
 /// Extract a leaf string value from a single-value walk map (e.g., SYS_NAME).
 ///
 /// Returns the string from the first (and typically only) entry.
+/// For `Bytes` values (which may be raw binary such as MAC addresses for chassis IDs),
+/// uses `bytes_to_display_string` to produce a safe display representation.
 fn extract_leaf_string(map: &IndexMap<Oid, SnmpValue>) -> Option<String> {
-    map.values().next().and_then(|v| v.as_str())
+    map.values().next().and_then(|v| {
+        if let Some(bytes) = v.as_bytes() {
+            Some(bytes_to_display_string(bytes))
+        } else {
+            v.as_str()
+        }
+    })
 }
 
 /// Extract a leaf TimeTicks value (as milliseconds) from a single-value walk map.
@@ -1031,5 +1074,75 @@ mod tests {
         let empty: IndexMap<Oid, SnmpValue> = IndexMap::new();
         let result = build_if_index_to_name(&empty);
         assert!(result.is_empty());
+    }
+
+    // ── bytes_to_display_string ──────────────────────────────────────────────
+
+    #[test]
+    fn bytes_to_display_string_ascii_input() {
+        let result = bytes_to_display_string(b"GigabitEthernet0/0");
+        assert_eq!(result, "GigabitEthernet0/0");
+    }
+
+    #[test]
+    fn bytes_to_display_string_binary_mac_input() {
+        let mac = &[0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let result = bytes_to_display_string(mac);
+        assert_eq!(result, "00:11:22:33:44:55");
+    }
+
+    #[test]
+    fn bytes_to_display_string_empty_input() {
+        let result = bytes_to_display_string(&[]);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn bytes_to_display_string_mixed_non_printable() {
+        // A byte below 0x20 (e.g. 0x01) triggers hex formatting
+        let bytes = &[0x01u8, 0xAB, 0xFF];
+        let result = bytes_to_display_string(bytes);
+        assert_eq!(result, "01:ab:ff");
+    }
+
+    #[test]
+    fn bytes_to_display_string_all_printable_boundary() {
+        // 0x20 (space) and 0x7E (~) are the boundary printable bytes
+        let bytes = &[0x20u8, 0x41, 0x7E]; // ' ', 'A', '~'
+        let result = bytes_to_display_string(bytes);
+        assert_eq!(result, " A~");
+    }
+
+    // ── get_u64_for_index negative i64 guard ─────────────────────────────────
+
+    #[test]
+    fn get_u64_for_index_negative_i64_returns_none() {
+        // A negative Integer value must not wrap around to a large u64.
+        let map = make_map(vec![(
+            ".1.3.6.1.2.1.31.1.1.1.15.3", // IF_HIGH_SPEED.3
+            SnmpValue::Integer(-1),
+        )]);
+        let result = get_u64_for_index(&map, oids::IF_HIGH_SPEED, 3);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn get_u64_for_index_zero_i64_returns_some() {
+        let map = make_map(vec![(
+            ".1.3.6.1.2.1.31.1.1.1.15.4",
+            SnmpValue::Integer(0),
+        )]);
+        let result = get_u64_for_index(&map, oids::IF_HIGH_SPEED, 4);
+        assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    fn get_u64_for_index_positive_i64_returns_some() {
+        let map = make_map(vec![(
+            ".1.3.6.1.2.1.31.1.1.1.15.7",
+            SnmpValue::Integer(1000),
+        )]);
+        let result = get_u64_for_index(&map, oids::IF_HIGH_SPEED, 7);
+        assert_eq!(result, Some(1000));
     }
 }

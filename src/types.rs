@@ -320,6 +320,7 @@ impl From<i64> for OperStatus {
             1 => OperStatus::Up,
             2 => OperStatus::Down,
             3 => OperStatus::Testing,
+            4 => OperStatus::Unknown,
             5 => OperStatus::Dormant,
             6 => OperStatus::NotPresent,
             7 => OperStatus::LowerLayerDown,
