@@ -28,6 +28,22 @@ This avoids creating multiple UDP sockets per device and prevents port
 exhaustion under bulk polling. The `async` nature serves caller-side
 concurrency (multiple devices in parallel), not within a single device.
 
+**Important:** Both `OsideSnmpSession::new()` and `session.walk()` must
+happen *inside* the `spawn_blocking` closure. Only `SnmpWalkConfig` (which
+is `Send`) is moved into the closure — do not attempt to create the session
+outside and move it in, as `OsideSnmpSession` may not be `Send`.
+
+### Timeouts
+
+Two configurable timeout values control SNMP behavior:
+
+- **`SNMP_START_TIMEOUT`** (default 200ms): Used for the initial `SYS_NAME`
+  probe during IP version selection. This probe serves double duty: it
+  determines which address (IPv4/IPv6) to use AND retrieves the `sysName`
+  value (which is mandatory — if the probe fails, the device is skipped).
+- **`SNMP_MAIN_TIMEOUT`** (default 500ms): Used for all subsequent walks
+  after the probe succeeds.
+
 ### Dependencies
 
 - **oside** (local path `../oside`): `OsideSnmpSession`, `SnmpWalkConfig`,
@@ -63,6 +79,9 @@ pub enum AysnmpError {
     #[error("Session creation failed: {0}")]
     SessionError(String),
 
+    #[error("Device unreachable: {0}")]
+    DeviceUnreachable(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -88,22 +107,26 @@ public API — conversion happens at the internal boundary.
 
 ```rust
 /// An SNMP Object Identifier, stored as a dotted-decimal string.
+/// Always stored with a leading dot (e.g., ".1.3.6.1.2.1").
+/// If constructed without a leading dot, one is prepended automatically.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Oid(String);
 
 impl Oid {
+    /// Creates a new Oid. Prepends a leading dot if not present.
+    /// e.g., Oid::new("1.3.6.1") becomes ".1.3.6.1"
     pub fn new(s: &str) -> Self;
     pub fn as_str(&self) -> &str;
     /// Returns the trailing suffix after stripping a prefix OID and the
     /// immediately following dot separator.
     /// e.g., Oid(".1.3.6.1.2.1.2.2.1.2.5").strip_prefix(".1.3.6.1.2.1.2.2.1.2")
     ///       => Some("5")    (not ".5")
-    /// Multi-component: "1.3.6.1.2.1.2.2.1.2.5.3" with same prefix => Some("5.3")
+    /// Multi-component: ".1.3.6.1.2.1.2.2.1.2.5.3" with same prefix => Some("5.3")
     pub fn strip_prefix(&self, prefix: &str) -> Option<String>;
 }
 
 impl Display for Oid { /* dotted decimal */ }
-impl From<&str> for Oid { /* wraps string */ }
+impl From<&str> for Oid { /* wraps string, normalizes leading dot */ }
 ```
 
 Internally converts to/from oside's `BerOid` via `Value::Set(BerOid)`.
@@ -117,7 +140,7 @@ Internally converts to/from oside's `BerOid` via `Value::Set(BerOid)`.
 pub enum SnmpValue {
     Integer(i64),
     Int32(i32),              // from oside SimpleInt32
-    String(String),          // OctetString, lossy UTF-8 converted at boundary
+    Bytes(Vec<u8>),          // from OctetString — raw bytes preserved
     Oid(Oid),
     IpAddress(String),       // dotted decimal
     Counter32(u32),
@@ -137,15 +160,18 @@ impl SnmpValue {
     /// Works for Counter32, Counter64, Gauge, TimeTicks.
     pub fn as_u64(&self) -> Option<u64>;
 
-    /// Returns the string content if this is a String or IpAddress variant.
-    pub fn as_str(&self) -> Option<&str>;
+    /// Returns lossy UTF-8 string for Bytes, or the string content for IpAddress.
+    pub fn as_str(&self) -> Option<String>;
+
+    /// Returns the raw bytes for Bytes or Opaque variants.
+    pub fn as_bytes(&self) -> Option<&[u8]>;
 }
 
-impl Display for SnmpValue { /* human-readable */ }
+impl Display for SnmpValue { /* human-readable; Bytes shown as lossy UTF-8 */ }
 ```
 
 **Conversion from oside's SnmpValue:**
-- `oside::SnmpValue::OctetString(bytes)` → `SnmpValue::String(String::from_utf8_lossy)`
+- `oside::SnmpValue::OctetString(bytes)` → `SnmpValue::Bytes(bytes)` (raw bytes preserved)
 - `oside::SnmpValue::SimpleInt32(v)` → `SnmpValue::Int32(v)`
 - `oside::SnmpValue::TimeTicks(centisecs)` → `SnmpValue::TimeTicks(centisecs as u64 * 10)`
 - `oside::SnmpValue::NoSuchObject`, `NoSuchInstance` → logged as `warn!`, entry skipped
@@ -153,8 +179,11 @@ impl Display for SnmpValue { /* human-readable */ }
 - `oside::SnmpValue::Unknown(_)` → logged as `warn!`, entry skipped
 - Other variants map directly by name.
 
-Extraction from oside's `Value<T>` wrapper: match on `Value::Set(inner)`,
-treat other variants (`Auto`, `Random`, `Func`) as errors.
+Extraction from oside's `Value<T>` wrapper: both `SnmpVarBind.name`
+(the OID, `Value<BerOid>`) and `SnmpVarBind.value` (the SNMP value,
+`Value<SnmpValue>`) are wrapped in `Value<T>`. Both must be unwrapped
+via `Value::Set(inner)`. Other `Value` variants (`Auto`, `Random`, `Func`)
+are treated as errors.
 
 ### SnmpVersion
 
@@ -179,6 +208,16 @@ pub enum SnmpVersion {
 }
 ```
 
+**Conversion to oside's SnmpVersion:**
+- `V2c { community }` → `oside::SnmpVersion::V2c(community)`
+- `V3 { auth_algorithm: None, .. }` → oside's `AuthAlgorithm::None`
+  (oside has its own `None` variant, distinct from Rust's `Option::None`)
+- `V3 { auth_algorithm: Some(HmacMd5), .. }` → oside's `AuthAlgorithm::HmacMd5`
+- `V3 { priv_algorithm: None, .. }` → oside's `PrivAlgorithm::None`
+- `V3 { priv_algorithm: Some(Des), .. }` → oside's `PrivAlgorithm::DesCbc`
+  (note: oside uses `DesCbc`, not `Des`)
+- `V3 { priv_algorithm: Some(Aes128), .. }` → oside's `PrivAlgorithm::Aes128`
+
 ### AuthAlgorithm and PrivAlgorithm
 
 ```rust
@@ -201,8 +240,6 @@ impl Display for PrivAlgorithm { /* "DES", "AES-128" */ }
 impl FromStr for PrivAlgorithm { /* case-insensitive parsing */ }
 ```
 
-Internally converted to oside's `AuthAlgorithm` and `PrivAlgorithm`.
-
 ---
 
 ## Library API
@@ -215,9 +252,16 @@ Internally converted to oside's `AuthAlgorithm` and `PrivAlgorithm`.
 pub struct SnmpCredential {
     pub version: SnmpVersion,
     pub port: u16,             // default 161
-    pub timeout: Duration,     // default 5s
+    pub timeout: Duration,     // default 500ms (SNMP_MAIN_TIMEOUT)
     pub max_repetitions: i32,  // default 10
     pub use_getbulk: bool,     // default true
+}
+
+impl SnmpCredential {
+    /// Creates a new SnmpCredential with the given version and sensible defaults
+    /// for all other fields (port=161, timeout=500ms, max_repetitions=10,
+    /// use_getbulk=true).
+    pub fn new(version: SnmpVersion) -> Self;
 }
 
 /// Trait for looking up SNMP credentials per device.
@@ -252,8 +296,9 @@ Performs an SNMP walk starting at `oid`. Returns an order-preserving map keyed
 by the full OID of each result, containing only real values.
 
 Internally creates an `OsideSnmpSession` with a `SnmpWalkConfig` derived from
-`target` + `credential`, runs `session.walk(oid)` inside `spawn_blocking`,
-and converts the resulting `Vec<SnmpVarBind>` into `IndexMap<Oid, SnmpValue>`.
+`target` + `credential`. Both session creation and `session.walk(oid)` happen
+inside `spawn_blocking` — only `SnmpWalkConfig` is moved into the closure.
+Converts the resulting `Vec<SnmpVarBind>` into `IndexMap<Oid, SnmpValue>`.
 
 **Sentinel handling:**
 - `EndOfMibView` → walk terminates normally.
@@ -275,7 +320,17 @@ pub async fn get_device_interface_status(
 
 Performs multiple SNMP walks and correlates the results by ifIndex to produce
 a unified per-interface view. All walks are performed on a single
-`OsideSnmpSession` inside one `spawn_blocking` call. Steps:
+`OsideSnmpSession` inside one `spawn_blocking` call (both session creation
+and all walks happen inside the closure).
+
+**Mandatory vs best-effort walks:** The `SYS_NAME` value is obtained from
+the initial probe (see IP Version Selection below) and is the only mandatory
+result. All other walks are best-effort: if a walk returns `EmptyWalkResult`,
+the corresponding fields are set to `None` or empty `Vec`. This is expected
+for non-Cisco devices (no CDP, no `LOC_IF_*`, no `SYS_CHASSIS_ID`), or
+devices that simply don't support certain MIBs.
+
+Steps:
 
 1. Walk `IF_DESCRIPTION` to build `ifIndex → ifName` mapping.
 2. Walk `IF_OPER_STATUS`, `LOC_IF_INPUT_CRC`, `LOC_IF_OUTPUT_QUEUE_DROPS`,
@@ -294,8 +349,9 @@ a unified per-interface view. All walks are performed on a single
 5. Walk LLDP management address table (`LLDP_REM_MAN_ADDR`) — the IP
    address is encoded in the OID suffix, not the value. Parse address
    subtype (1=IPv4, 2=IPv6) and address bytes from the OID index.
-6. Walk system OIDs (`SYS_NAME`, `SYS_UPTIME`, `SYS_CONTACT`,
-   `SYS_LOCATION`, `SYS_DESCRIPTION`) — single-value leaf walks.
+6. Walk system OIDs (`SYS_UPTIME`, `SYS_CONTACT`, `SYS_LOCATION`,
+   `SYS_DESCRIPTION`) — single-value leaf walks. (`SYS_NAME` is already
+   available from the probe.)
 7. Walk chassis ID from both `SYS_CHASSIS_ID` (Cisco-proprietary) and
    `LLDP_LOC_CHASSIS_ID` (vendor-neutral). Use whichever returns a
    non-empty value; if both return data, keep both (Cisco-specific in
@@ -322,8 +378,8 @@ field. Index structure: `<column>.<ifIndex>.<deviceIndex>`.
 Fields not available from CDP: `system_name` → None, `system_description` → None.
 
 **cdpCacheAddress decoding:** Column .4 contains raw address bytes
-(`OctetString`), not a human-readable string. Do NOT apply
-`String::from_utf8_lossy`. Instead:
+(returned as `SnmpValue::Bytes`), not a human-readable string. Do NOT use
+`as_str()` for decoding. Instead use `as_bytes()` and:
 - If `cdpCacheAddressType` (column .3) is available, use it to determine
   the protocol (1 = IP).
 - If column .3 is unavailable, use length-based heuristic: 4 bytes → IPv4
@@ -594,15 +650,20 @@ timestamp (matching the selected address family).
 ### IP Version Selection Policy
 
 When a device has both `last_ipv4` and `last_ipv6`, the selection policy
-determines which to try first. The race is implemented as a single
-lightweight SNMP probe (GET of `SYS_NAME`) on both addresses; whichever
-responds first is used for all subsequent walks. The losing probe's
-session is dropped.
+determines which to try first. The selection uses a sequential probe
+approach with the `SYS_NAME` OID:
 
-- **prefer-v6** (default): Try IPv6 first. If no response within 100ms,
-  also try IPv4. Use whichever responds first.
-- **prefer-v4**: Try IPv4 first. If no response within 100ms, also try
-  IPv6. Use whichever responds first.
+1. Try the preferred address with `SNMP_START_TIMEOUT` (default 200ms).
+2. If it responds → use that address (and keep the `sysName` result).
+3. If no response → try the other address with `SNMP_START_TIMEOUT`.
+4. If that responds → use that address.
+5. If neither responds → skip the device (log as `warn!`).
+
+This approach avoids leaking blocking threads (no concurrent racing).
+
+Policies:
+- **prefer-v6** (default): Try IPv6 first, fall back to IPv4.
+- **prefer-v4**: Try IPv4 first, fall back to IPv6.
 - **v6-only**: Only try IPv6. Skip devices with no `last_ipv6`.
 - **v4-only**: Only try IPv4. Skip devices with no `last_ipv4`.
 
@@ -637,7 +698,9 @@ aysnmp bulk --source-url <URL> [--source-url <URL> ...] \
             --output-url <URL> \
             --community <str> \
             [--parallel <N>] \
-            [--ip-policy <prefer-v6|prefer-v4|v6-only|v4-only>]
+            [--ip-policy <prefer-v6|prefer-v4|v6-only|v4-only>] \
+            [--start-timeout <ms>] \
+            [--main-timeout <ms>]
 ```
 
 SNMPv3 arguments (`--v3-user`, `--v3-auth-algo`, `--v3-auth-pass`,
