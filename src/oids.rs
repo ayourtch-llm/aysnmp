@@ -45,6 +45,14 @@ pub const LLDP_REM_SYS_NAME: &str = ".1.0.8802.1.1.2.1.4.1.1.9";
 pub const LLDP_REM_SYS_DESC: &str = ".1.0.8802.1.1.2.1.4.1.1.10";
 pub const LLDP_REM_MAN_ADDR: &str = ".1.0.8802.1.1.2.1.4.2.1.4";
 
+// IP Address Tables
+pub const IP_AD_ENT_ADDR: &str = ".1.3.6.1.2.1.4.20.1.1";
+pub const IP_AD_ENT_IF_INDEX: &str = ".1.3.6.1.2.1.4.20.1.2";
+pub const IP_AD_ENT_NET_MASK: &str = ".1.3.6.1.2.1.4.20.1.3";
+pub const IP_ADDRESS_TABLE: &str = ".1.3.6.1.2.1.4.34";
+pub const IP_ADDRESS_IF_INDEX: &str = ".1.3.6.1.2.1.4.34.1.3";
+pub const IPV6_ADDR_ENTRY: &str = ".1.3.6.1.2.1.55.1.8";
+
 // ARP and MAC
 pub const ARP_TABLE: &str = ".1.3.6.1.2.1.3.1.1.2";
 pub const MAC_ADDRESS_TABLE: &str = ".1.3.6.1.2.1.17.4.3.1.2";
@@ -117,6 +125,12 @@ mod tests {
         ("LLDP_REM_SYS_NAME", LLDP_REM_SYS_NAME),
         ("LLDP_REM_SYS_DESC", LLDP_REM_SYS_DESC),
         ("LLDP_REM_MAN_ADDR", LLDP_REM_MAN_ADDR),
+        ("IP_AD_ENT_ADDR", IP_AD_ENT_ADDR),
+        ("IP_AD_ENT_IF_INDEX", IP_AD_ENT_IF_INDEX),
+        ("IP_AD_ENT_NET_MASK", IP_AD_ENT_NET_MASK),
+        ("IP_ADDRESS_TABLE", IP_ADDRESS_TABLE),
+        ("IP_ADDRESS_IF_INDEX", IP_ADDRESS_IF_INDEX),
+        ("IPV6_ADDR_ENTRY", IPV6_ADDR_ENTRY),
         ("ARP_TABLE", ARP_TABLE),
         ("MAC_ADDRESS_TABLE", MAC_ADDRESS_TABLE),
         ("VLAN_TABLE", VLAN_TABLE),
@@ -156,8 +170,8 @@ mod tests {
 
     #[test]
     fn test_oid_count() {
-        // Ensure we have all 56 OIDs defined
-        assert_eq!(ALL_OIDS.len(), 56);
+        // Ensure we have all 62 OIDs defined
+        assert_eq!(ALL_OIDS.len(), 62);
     }
 
     #[test]

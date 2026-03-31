@@ -163,7 +163,7 @@ async fn test_get_device_interface_status() {
     };
 
     let cred = v2c_cred(&community);
-    let status = get_device_interface_status(&target, &cred, None)
+    let status = get_device_interface_status(&target, &cred, None, true)
         .await
         .expect("get_device_interface_status should succeed");
 

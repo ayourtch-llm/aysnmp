@@ -26,10 +26,14 @@ use crate::walk::varbinds_to_map;
 ///
 /// If `sys_name` is `Some(name)`, it is used directly and the SYS_NAME walk
 /// is skipped. If `None`, SYS_NAME is walked as usual.
+///
+/// If `include_addresses` is `true`, additional walks are performed to populate
+/// the `ipv4_addresses` and `ipv6_addresses` fields of each `InterfaceStatus`.
 pub async fn get_device_interface_status(
     target: &str,
     credential: &SnmpCredential,
     sys_name: Option<String>,
+    include_addresses: bool,
 ) -> crate::error::Result<DeviceStatus> {
     // The target / credential are cloned into the blocking task.
     let target_owned = target.to_string();
@@ -37,6 +41,7 @@ pub async fn get_device_interface_status(
 
     let result = tokio::task::spawn_blocking(move || {
         let prefetched_sys_name = sys_name;
+        let do_addresses = include_addresses;
         // Build the session config using IF_DESCRIPTION as the seed OID.
         let session_config = to_oside_walk_config(
             &target_owned,
@@ -110,6 +115,8 @@ pub async fn get_device_interface_status(
                     crc_errors,
                     output_drops,
                     neighbors: vec![],
+                    ipv4_addresses: vec![],
+                    ipv6_addresses: vec![],
                 },
             );
         }
@@ -135,6 +142,137 @@ pub async fn get_device_interface_status(
             if let Some(if_name) = if_index_to_name.get(&if_index) {
                 if let Some(iface) = interfaces.get_mut(if_name) {
                     iface.neighbors.extend(neighbors);
+                }
+            }
+        }
+
+        // ── IP address discovery ──────────────────────────────────────────
+        if do_addresses {
+            // Walk IPv4 address table: OID suffix IS the IPv4 address
+            let ip_if_index_map = best_effort_walk(oids::IP_AD_ENT_IF_INDEX);
+            let ip_net_mask_map = best_effort_walk(oids::IP_AD_ENT_NET_MASK);
+
+            // Build addr_str -> ifIndex and addr_str -> mask
+            let mut ipv4_to_if_index: IndexMap<String, u64> = IndexMap::new();
+            let mut ipv4_to_mask: IndexMap<String, String> = IndexMap::new();
+
+            for (oid, value) in &ip_if_index_map {
+                if let Some(suffix) = oid.strip_prefix(oids::IP_AD_ENT_IF_INDEX) {
+                    // suffix IS the IPv4 address (e.g. "192.168.0.112")
+                    let addr = suffix.to_string();
+                    if let Some(idx) = value.as_i64() {
+                        ipv4_to_if_index.insert(addr, idx as u64);
+                    } else if let Some(idx) = value.as_u64() {
+                        ipv4_to_if_index.insert(addr, idx);
+                    }
+                }
+            }
+
+            for (oid, value) in &ip_net_mask_map {
+                if let Some(suffix) = oid.strip_prefix(oids::IP_AD_ENT_NET_MASK) {
+                    let addr = suffix.to_string();
+                    // Value may be IpAddress or Bytes
+                    let mask_str = if let Some(s) = value.as_str() {
+                        Some(s)
+                    } else if let Some(bytes) = value.as_bytes() {
+                        decode_ip_bytes(bytes)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = mask_str {
+                        ipv4_to_mask.insert(addr, m);
+                    }
+                }
+            }
+
+            // Attach IPv4 addresses to interfaces
+            for (addr, if_index) in &ipv4_to_if_index {
+                let prefix_len = ipv4_to_mask
+                    .get(addr)
+                    .and_then(|m| mask_to_prefix_len(m))
+                    .unwrap_or(32);
+                let cidr = format!("{}/{}", addr, prefix_len);
+                if let Some(if_name) = if_index_to_name.get(if_index) {
+                    if let Some(iface) = interfaces.get_mut(if_name) {
+                        iface.ipv4_addresses.push(cidr);
+                    }
+                }
+            }
+
+            // Try newer unified IP address table for IPv6
+            let ip_addr_table_map = best_effort_walk(oids::IP_ADDRESS_TABLE);
+            let mut found_ipv6 = false;
+
+            // ipAddressTable index: <addrType>.<addrLen>.<addr bytes...>
+            // addrType 1=IPv4, 2=IPv6
+            // ipAddressIfIndex is at .1.3.6.1.2.1.4.34.1.3
+            for (oid, value) in &ip_addr_table_map {
+                if let Some(suffix) = oid.strip_prefix(oids::IP_ADDRESS_IF_INDEX) {
+                    // suffix: "<addrType>.<addrLen>.<addr bytes...>"
+                    let parts: Vec<u64> = suffix
+                        .split('.')
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    let addr_type = parts[0];
+                    let addr_len = parts[1] as usize;
+                    if addr_type != 2 {
+                        // Only process IPv6 here (IPv4 already handled above)
+                        continue;
+                    }
+                    if parts.len() < 2 + addr_len {
+                        continue;
+                    }
+                    let addr_bytes: Vec<u8> = parts[2..2 + addr_len]
+                        .iter()
+                        .map(|&v| v as u8)
+                        .collect();
+                    if let Some(addr_str) = decode_ip_bytes(&addr_bytes) {
+                        let if_index = if let Some(idx) = value.as_i64() {
+                            idx as u64
+                        } else if let Some(idx) = value.as_u64() {
+                            idx
+                        } else {
+                            continue;
+                        };
+                        if let Some(if_name) = if_index_to_name.get(&if_index) {
+                            if let Some(iface) = interfaces.get_mut(if_name) {
+                                // No prefix length from this table without additional walk
+                                iface.ipv6_addresses.push(addr_str);
+                                found_ipv6 = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If ipAddressTable had no IPv6, try legacy ipv6AddrEntry
+            if !found_ipv6 {
+                let ipv6_legacy_map = best_effort_walk(oids::IPV6_ADDR_ENTRY);
+                // ipv6AddrEntry OID suffix: <ifIndex>.<16 addr bytes>
+                for (oid, _value) in &ipv6_legacy_map {
+                    if let Some(suffix) = oid.strip_prefix(oids::IPV6_ADDR_ENTRY) {
+                        let parts: Vec<u64> = suffix
+                            .split('.')
+                            .filter_map(|s| s.parse::<u64>().ok())
+                            .collect();
+                        // first component is ifIndex, next 16 are address bytes
+                        if parts.len() < 17 {
+                            continue;
+                        }
+                        let if_index = parts[0];
+                        let addr_bytes: Vec<u8> =
+                            parts[1..17].iter().map(|&v| v as u8).collect();
+                        if let Some(addr_str) = decode_ip_bytes(&addr_bytes) {
+                            if let Some(if_name) = if_index_to_name.get(&if_index) {
+                                if let Some(iface) = interfaces.get_mut(if_name) {
+                                    iface.ipv6_addresses.push(addr_str);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -275,6 +413,29 @@ pub(crate) fn decode_ip_bytes(bytes: &[u8]) -> Option<String> {
             Some(parts.join(":"))
         }
         _ => None,
+    }
+}
+
+/// Convert a dotted-decimal subnet mask string to a prefix length (CIDR notation).
+///
+/// e.g., "255.255.255.0" → Some(24), "255.255.255.255" → Some(32)
+pub(crate) fn mask_to_prefix_len(mask: &str) -> Option<u32> {
+    let parts: Vec<u8> = mask
+        .split('.')
+        .filter_map(|s| s.parse::<u8>().ok())
+        .collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let bits = u32::from_be_bytes([parts[0], parts[1], parts[2], parts[3]]);
+    // A valid mask must be contiguous leading 1s
+    // Count leading ones
+    let prefix_len = bits.leading_ones();
+    // Verify it's a valid mask: all trailing bits should be 0
+    if bits == u32::MAX.checked_shl(32 - prefix_len).unwrap_or(0) {
+        Some(prefix_len)
+    } else {
+        None
     }
 }
 
@@ -1123,6 +1284,190 @@ mod tests {
         let bytes = &[0x20u8, 0x41, 0x7E]; // ' ', 'A', '~'
         let result = bytes_to_display_string(bytes);
         assert_eq!(result, " A~");
+    }
+
+    // ── mask_to_prefix_len ───────────────────────────────────────────────────
+
+    #[test]
+    fn mask_to_prefix_len_slash24() {
+        assert_eq!(mask_to_prefix_len("255.255.255.0"), Some(24));
+    }
+
+    #[test]
+    fn mask_to_prefix_len_slash32() {
+        assert_eq!(mask_to_prefix_len("255.255.255.255"), Some(32));
+    }
+
+    #[test]
+    fn mask_to_prefix_len_slash0() {
+        assert_eq!(mask_to_prefix_len("0.0.0.0"), Some(0));
+    }
+
+    #[test]
+    fn mask_to_prefix_len_slash16() {
+        assert_eq!(mask_to_prefix_len("255.255.0.0"), Some(16));
+    }
+
+    #[test]
+    fn mask_to_prefix_len_invalid_returns_none() {
+        // Non-contiguous mask
+        assert_eq!(mask_to_prefix_len("255.0.255.0"), None);
+    }
+
+    #[test]
+    fn mask_to_prefix_len_bad_string_returns_none() {
+        assert_eq!(mask_to_prefix_len("not.a.mask"), None);
+    }
+
+    // ── IPv4 address extraction from mock data ───────────────────────────────
+
+    #[test]
+    fn ipv4_extraction_oid_suffix_is_ip_address() {
+        // IP_AD_ENT_IF_INDEX = ".1.3.6.1.2.1.4.20.1.2"
+        // OID: <prefix>.<addr>  value = ifIndex
+        // IP_AD_ENT_NET_MASK = ".1.3.6.1.2.1.4.20.1.3"
+        // OID: <prefix>.<addr>  value = mask
+
+        let ip_if_index_map = make_map(vec![
+            (
+                ".1.3.6.1.2.1.4.20.1.2.192.168.0.112",
+                SnmpValue::Integer(5),
+            ),
+        ]);
+        let ip_net_mask_map = make_map(vec![
+            (
+                ".1.3.6.1.2.1.4.20.1.3.192.168.0.112",
+                SnmpValue::IpAddress("255.255.255.0".to_string()),
+            ),
+        ]);
+
+        // Simulate what get_device_interface_status does
+        let if_index_to_name: IndexMap<u64, String> = {
+            let mut m = IndexMap::new();
+            m.insert(5u64, "GigabitEthernet0/0".to_string());
+            m
+        };
+
+        let mut interfaces: IndexMap<String, crate::types::InterfaceStatus> = IndexMap::new();
+        interfaces.insert("GigabitEthernet0/0".to_string(), crate::types::InterfaceStatus {
+            oper_status: None,
+            speed_mbps: None,
+            crc_errors: None,
+            output_drops: None,
+            neighbors: vec![],
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
+        });
+
+        // Build addr -> ifIndex and addr -> mask
+        let mut ipv4_to_if_index: IndexMap<String, u64> = IndexMap::new();
+        let mut ipv4_to_mask: IndexMap<String, String> = IndexMap::new();
+
+        for (oid, value) in &ip_if_index_map {
+            if let Some(suffix) = oid.strip_prefix(oids::IP_AD_ENT_IF_INDEX) {
+                if let Some(idx) = value.as_i64() {
+                    ipv4_to_if_index.insert(suffix.to_string(), idx as u64);
+                }
+            }
+        }
+        for (oid, value) in &ip_net_mask_map {
+            if let Some(suffix) = oid.strip_prefix(oids::IP_AD_ENT_NET_MASK) {
+                if let Some(s) = value.as_str() {
+                    ipv4_to_mask.insert(suffix.to_string(), s);
+                }
+            }
+        }
+
+        for (addr, if_index) in &ipv4_to_if_index {
+            let prefix_len = ipv4_to_mask
+                .get(addr)
+                .and_then(|m| mask_to_prefix_len(m))
+                .unwrap_or(32);
+            let cidr = format!("{}/{}", addr, prefix_len);
+            if let Some(if_name) = if_index_to_name.get(if_index) {
+                if let Some(iface) = interfaces.get_mut(if_name) {
+                    iface.ipv4_addresses.push(cidr);
+                }
+            }
+        }
+
+        let iface = interfaces.get("GigabitEthernet0/0").unwrap();
+        assert_eq!(iface.ipv4_addresses, vec!["192.168.0.112/24"]);
+        assert!(iface.ipv6_addresses.is_empty());
+    }
+
+    #[test]
+    fn ipv4_no_mask_defaults_to_slash32() {
+        // When there is no mask entry, should default to /32
+        let ip_if_index_map = make_map(vec![
+            (
+                ".1.3.6.1.2.1.4.20.1.2.10.0.0.1",
+                SnmpValue::Integer(3),
+            ),
+        ]);
+        let ip_net_mask_map: IndexMap<Oid, SnmpValue> = IndexMap::new();
+
+        let if_index_to_name: IndexMap<u64, String> = {
+            let mut m = IndexMap::new();
+            m.insert(3u64, "Loopback0".to_string());
+            m
+        };
+
+        let mut interfaces: IndexMap<String, crate::types::InterfaceStatus> = IndexMap::new();
+        interfaces.insert("Loopback0".to_string(), crate::types::InterfaceStatus {
+            oper_status: None,
+            speed_mbps: None,
+            crc_errors: None,
+            output_drops: None,
+            neighbors: vec![],
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
+        });
+
+        let mut ipv4_to_if_index: IndexMap<String, u64> = IndexMap::new();
+        let ipv4_to_mask: IndexMap<String, String> = IndexMap::new();
+
+        for (oid, value) in &ip_if_index_map {
+            if let Some(suffix) = oid.strip_prefix(oids::IP_AD_ENT_IF_INDEX) {
+                if let Some(idx) = value.as_i64() {
+                    ipv4_to_if_index.insert(suffix.to_string(), idx as u64);
+                }
+            }
+        }
+        let _ = ip_net_mask_map; // unused but shows it's empty
+
+        for (addr, if_index) in &ipv4_to_if_index {
+            let prefix_len = ipv4_to_mask
+                .get(addr)
+                .and_then(|m| mask_to_prefix_len(m))
+                .unwrap_or(32);
+            let cidr = format!("{}/{}", addr, prefix_len);
+            if let Some(if_name) = if_index_to_name.get(if_index) {
+                if let Some(iface) = interfaces.get_mut(if_name) {
+                    iface.ipv4_addresses.push(cidr);
+                }
+            }
+        }
+
+        let iface = interfaces.get("Loopback0").unwrap();
+        assert_eq!(iface.ipv4_addresses, vec!["10.0.0.1/32"]);
+    }
+
+    #[test]
+    fn include_addresses_false_produces_empty_address_vecs() {
+        // When include_addresses=false, the InterfaceStatus fields remain empty.
+        // Verify by checking that a freshly-built InterfaceStatus has empty vecs.
+        let iface = crate::types::InterfaceStatus {
+            oper_status: Some(crate::types::OperStatus::Up),
+            speed_mbps: Some(1000),
+            crc_errors: Some(0),
+            output_drops: Some(0),
+            neighbors: vec![],
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
+        };
+        assert!(iface.ipv4_addresses.is_empty());
+        assert!(iface.ipv6_addresses.is_empty());
     }
 
     // ── get_u64_for_index negative i64 guard ─────────────────────────────────

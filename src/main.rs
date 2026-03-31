@@ -102,6 +102,10 @@ enum Commands {
         #[arg(long, default_value = "5000")]
         timeout: u64,
 
+        /// Also discover IP addresses assigned to interfaces
+        #[arg(long, default_value_t = false)]
+        include_addresses: bool,
+
         #[command(flatten)]
         creds: CredentialArgs,
     },
@@ -131,6 +135,10 @@ enum Commands {
         /// Timeout (ms) for subsequent walks after probe succeeds
         #[arg(long, default_value_t = 500)]
         main_timeout: u64,
+
+        /// Also discover IP addresses assigned to interfaces
+        #[arg(long, default_value_t = false)]
+        include_addresses: bool,
 
         #[command(flatten)]
         creds: CredentialArgs,
@@ -296,12 +304,12 @@ async fn main() {
         }
 
         // ── status ────────────────────────────────────────────────────────────
-        Commands::Status { target, timeout, creds } => {
+        Commands::Status { target, timeout, include_addresses, creds } => {
             let version = creds.to_snmp_version();
             let mut credential = SnmpCredential::new(version);
             credential.timeout = Duration::from_millis(timeout);
 
-            match get_device_interface_status(&target, &credential, None).await {
+            match get_device_interface_status(&target, &credential, None, include_addresses).await {
                 Ok(status) => {
                     let json = serde_json::to_string_pretty(&status)
                         .expect("serialization failed");
@@ -322,6 +330,7 @@ async fn main() {
             ip_policy,
             start_timeout,
             main_timeout,
+            include_addresses,
             creds,
         } => {
             let version = creds.to_snmp_version();
@@ -428,6 +437,7 @@ async fn main() {
                 let ver = version.clone();
                 let start_to = start_timeout;
                 let main_to = main_timeout;
+                let incl_addrs = include_addresses;
 
                 let task = tokio::spawn(async move {
                     let _permit = sem.acquire().await.expect("semaphore closed");
@@ -464,7 +474,7 @@ async fn main() {
                         Some(probed_sys_name)
                     };
 
-                    match get_device_interface_status(&ip, &credential, sys_name_opt).await {
+                    match get_device_interface_status(&ip, &credential, sys_name_opt, incl_addrs).await {
                         Ok(status) => {
                             info!(ip = %ip, "polled successfully");
                             Some(status)

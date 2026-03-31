@@ -361,6 +361,8 @@ pub struct InterfaceStatus {
     pub crc_errors: Option<u64>,
     pub output_drops: Option<u64>,
     pub neighbors: Vec<Neighbor>,
+    pub ipv4_addresses: Vec<String>,
+    pub ipv6_addresses: Vec<String>,
 }
 
 // ─── NeighborSource ────────────────────────────────────────────────────────
@@ -815,6 +817,8 @@ mod tests {
             crc_errors: Some(0),
             output_drops: Some(0),
             neighbors: vec![],
+            ipv4_addresses: vec![],
+            ipv6_addresses: vec![],
         };
         assert!(iface.neighbors.is_empty());
         assert_eq!(iface.oper_status, Some(OperStatus::Up));
