@@ -247,9 +247,9 @@ pub(crate) fn bytes_to_display_string(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    if bytes.iter().all(|&b| b >= 0x20 && b <= 0x7E) {
-        // Safe: all bytes are printable ASCII, which is valid UTF-8
-        String::from_utf8(bytes.to_vec()).unwrap_or_default()
+    if bytes.iter().all(|&b| (b >= 0x20 && b <= 0x7E) || b == b'\n' || b == b'\r' || b == b'\t') {
+        // Safe: all bytes are printable ASCII + common whitespace, valid UTF-8
+        String::from_utf8_lossy(bytes).into_owned()
     } else {
         bytes
             .iter()

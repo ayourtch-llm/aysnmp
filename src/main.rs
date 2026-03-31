@@ -84,6 +84,10 @@ enum Commands {
         #[arg(long)]
         oid: String,
 
+        /// SNMP timeout in milliseconds
+        #[arg(long, default_value = "5000")]
+        timeout: u64,
+
         #[command(flatten)]
         creds: CredentialArgs,
     },
@@ -93,6 +97,10 @@ enum Commands {
         /// Target IP address
         #[arg(long)]
         target: String,
+
+        /// SNMP timeout in milliseconds
+        #[arg(long, default_value = "5000")]
+        timeout: u64,
 
         #[command(flatten)]
         creds: CredentialArgs,
@@ -269,9 +277,10 @@ async fn main() {
 
     match cli.command {
         // ── walk ──────────────────────────────────────────────────────────────
-        Commands::Walk { target, oid, creds } => {
+        Commands::Walk { target, oid, timeout, creds } => {
             let version = creds.to_snmp_version();
-            let credential = SnmpCredential::new(version);
+            let mut credential = SnmpCredential::new(version);
+            credential.timeout = Duration::from_millis(timeout);
 
             match snmp_walk(&target, &credential, &oid).await {
                 Ok(map) => {
@@ -287,9 +296,10 @@ async fn main() {
         }
 
         // ── status ────────────────────────────────────────────────────────────
-        Commands::Status { target, creds } => {
+        Commands::Status { target, timeout, creds } => {
             let version = creds.to_snmp_version();
-            let credential = SnmpCredential::new(version);
+            let mut credential = SnmpCredential::new(version);
+            credential.timeout = Duration::from_millis(timeout);
 
             match get_device_interface_status(&target, &credential, None).await {
                 Ok(status) => {
