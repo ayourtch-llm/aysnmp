@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -6,9 +6,11 @@ use clap::{Parser, Subcommand};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+use aysnmp::discover::{device_from_discovered_ip, extract_new_neighbor_ips, probe_ips};
 use aysnmp::status::get_device_interface_status;
 use aysnmp::types::{
-    AuthAlgorithm, PrivAlgorithm, SnmpCredential, SnmpCredentialProvider, SnmpVersion,
+    AuthAlgorithm, DeviceStatus, PrivAlgorithm, SnmpCredential, SnmpCredentialProvider,
+    SnmpVersion,
 };
 use aysnmp::walk::snmp_walk;
 
@@ -139,6 +141,12 @@ enum Commands {
         /// Also discover IP addresses assigned to interfaces
         #[arg(long, default_value_t = false)]
         include_addresses: bool,
+
+        /// Enable network discovery: after each polling round, probe neighbor
+        /// IPs found via CDP/LLDP and add responsive ones to the next round.
+        /// The growing device list is written to this URL after each round.
+        #[arg(long)]
+        discover: Option<String>,
 
         #[command(flatten)]
         creds: CredentialArgs,
@@ -331,6 +339,7 @@ async fn main() {
             start_timeout,
             main_timeout,
             include_addresses,
+            discover,
             creds,
         } => {
             let version = creds.to_snmp_version();
@@ -401,135 +410,311 @@ async fn main() {
             }
 
             // Deduplicate: key = candidate IP, value = (device, last_seen_for_family)
-            let mut by_ip: HashMap<String, aycallhome::Device> = HashMap::new();
-            for device in all_devices {
-                let Some((ip, is_v4)) = candidate_ip(&device, &ip_policy) else {
-                    continue;
-                };
-                let new_ts = if is_v4 {
-                    device.last_seen_ipv4
-                } else {
-                    device.last_seen_ipv6
-                };
-                let entry = by_ip.entry(ip).or_insert_with(|| device.clone());
-                let existing_ts = if is_v4 {
-                    entry.last_seen_ipv4
-                } else {
-                    entry.last_seen_ipv6
-                };
-                if new_ts > existing_ts {
-                    *entry = device;
+            fn dedup_devices(
+                devices: Vec<aycallhome::Device>,
+                ip_policy: &str,
+            ) -> Vec<aycallhome::Device> {
+                let mut by_ip: HashMap<String, aycallhome::Device> = HashMap::new();
+                for device in devices {
+                    let Some((ip, is_v4)) = candidate_ip(&device, ip_policy) else {
+                        continue;
+                    };
+                    let new_ts = if is_v4 {
+                        device.last_seen_ipv4
+                    } else {
+                        device.last_seen_ipv6
+                    };
+                    let entry = by_ip.entry(ip).or_insert_with(|| device.clone());
+                    let existing_ts = if is_v4 {
+                        entry.last_seen_ipv4
+                    } else {
+                        entry.last_seen_ipv6
+                    };
+                    if new_ts > existing_ts {
+                        *entry = device;
+                    }
                 }
+                by_ip.into_values().collect()
             }
 
-            let devices: Vec<aycallhome::Device> = by_ip.into_values().collect();
-            info!("after deduplication: {} unique devices", devices.len());
+            /// Poll a batch of devices and return their DeviceStatus results.
+            async fn poll_devices(
+                devices: Vec<aycallhome::Device>,
+                ip_policy: &str,
+                version: &SnmpVersion,
+                provider_arc: Arc<dyn SnmpCredentialProvider>,
+                parallel: usize,
+                start_timeout: u64,
+                main_timeout: u64,
+                include_addresses: bool,
+            ) -> Vec<DeviceStatus> {
+                let semaphore = Arc::new(Semaphore::new(parallel));
+                let mut tasks = Vec::new();
 
-            // ── Poll all devices in parallel with semaphore ───────────────────
-            let semaphore = Arc::new(Semaphore::new(parallel));
-            let provider_arc: Arc<dyn SnmpCredentialProvider> = provider;
-            let mut tasks = Vec::new();
+                for device in devices {
+                    let sem = semaphore.clone();
+                    let prov = provider_arc.clone();
+                    let policy = ip_policy.to_string();
+                    let ver = version.clone();
+                    let start_to = start_timeout;
+                    let main_to = main_timeout;
+                    let incl_addrs = include_addresses;
 
-            for device in devices {
-                let sem = semaphore.clone();
-                let prov = provider_arc.clone();
-                let policy = ip_policy.clone();
-                let ver = version.clone();
-                let start_to = start_timeout;
-                let main_to = main_timeout;
-                let incl_addrs = include_addresses;
+                    let task = tokio::spawn(async move {
+                        let _permit = sem.acquire().await.expect("semaphore closed");
 
-                let task = tokio::spawn(async move {
-                    let _permit = sem.acquire().await.expect("semaphore closed");
+                        let (ip, probed_sys_name) =
+                            match select_ip(&device, &policy, &ver, start_to).await {
+                                Some(pair) => pair,
+                                None => {
+                                    warn!(
+                                        serial = %device.serial,
+                                        "no reachable IP found, skipping"
+                                    );
+                                    return None;
+                                }
+                            };
 
-                    // Select IP with probing; probe also retrieves sysName.
-                    let (ip, probed_sys_name) =
-                        match select_ip(&device, &policy, &ver, start_to).await {
-                            Some(pair) => pair,
+                        let credential = match prov.get_snmp_credential(&ip) {
+                            Some(mut c) => {
+                                c.timeout = Duration::from_millis(main_to);
+                                c
+                            }
                             None => {
-                                warn!(
-                                    serial = %device.serial,
-                                    "no reachable IP found, skipping"
-                                );
+                                warn!(ip = %ip, "no credential available, skipping");
                                 return None;
                             }
                         };
 
-                    // Get credential (with correct main timeout)
-                    let credential = match prov.get_snmp_credential(&ip) {
-                        Some(mut c) => {
-                            c.timeout = Duration::from_millis(main_to);
-                            c
-                        }
-                        None => {
-                            warn!(ip = %ip, "no credential available, skipping");
-                            return None;
-                        }
-                    };
-
-                    // Pass the probed sysName to avoid re-walking it.
-                    let sys_name_opt = if probed_sys_name.is_empty() {
-                        None
-                    } else {
-                        Some(probed_sys_name)
-                    };
-
-                    match get_device_interface_status(&ip, &credential, sys_name_opt, incl_addrs).await {
-                        Ok(status) => {
-                            info!(ip = %ip, "polled successfully");
-                            Some(status)
-                        }
-                        Err(e) => {
-                            warn!(ip = %ip, "polling failed: {}", e);
+                        let sys_name_opt = if probed_sys_name.is_empty() {
                             None
+                        } else {
+                            Some(probed_sys_name)
+                        };
+
+                        match get_device_interface_status(
+                            &ip,
+                            &credential,
+                            sys_name_opt,
+                            incl_addrs,
+                        )
+                        .await
+                        {
+                            Ok(status) => {
+                                info!(ip = %ip, "polled successfully");
+                                Some(status)
+                            }
+                            Err(e) => {
+                                warn!(ip = %ip, "polling failed: {}", e);
+                                None
+                            }
+                        }
+                    });
+
+                    tasks.push(task);
+                }
+
+                let mut results = Vec::new();
+                for task in tasks {
+                    match task.await {
+                        Ok(Some(status)) => results.push(status),
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!("task join error: {}", e);
                         }
                     }
+                }
+                results
+            }
+
+            let provider_arc: Arc<dyn SnmpCredentialProvider> = provider;
+
+            if let Some(ref discover_url) = discover {
+                // ── Discovery mode ────────────────────────────────────────────
+                // Track all IPs we've ever attempted (to avoid re-probing).
+                let mut known_ips: HashSet<String> = HashSet::new();
+                // Accumulate all DeviceStatus results across rounds.
+                let mut all_results: Vec<DeviceStatus> = Vec::new();
+                // The growing device list (starts with initial load).
+                let mut discovery_devices = all_devices;
+
+                let mut round = 0usize;
+                loop {
+                    round += 1;
+
+                    let batch = dedup_devices(discovery_devices.clone(), &ip_policy);
+                    let batch_size = batch.len();
+                    info!("Discovery round {}: polling {} devices", round, batch_size);
+
+                    // Record all IPs in this batch as known/attempted.
+                    for device in &batch {
+                        if let Some(ref ip) = device.last_ipv4 {
+                            known_ips.insert(ip.clone());
+                        }
+                        if let Some(ref ip) = device.last_ipv6 {
+                            known_ips.insert(ip.clone());
+                        }
+                    }
+
+                    let round_results = poll_devices(
+                        batch,
+                        &ip_policy,
+                        &version,
+                        provider_arc.clone(),
+                        parallel,
+                        start_timeout,
+                        main_timeout,
+                        include_addresses,
+                    )
+                    .await;
+
+                    let results_count = round_results.len();
+
+                    // Extract new neighbor IPs from this round's results.
+                    let new_neighbor_ips =
+                        extract_new_neighbor_ips(&round_results, &known_ips);
+                    let neighbor_count = new_neighbor_ips.len();
+
+                    // Probe new neighbor IPs to find responsive devices.
+                    let responsive = probe_ips(
+                        &new_neighbor_ips,
+                        &version,
+                        start_timeout,
+                        parallel,
+                    )
+                    .await;
+                    let responsive_count = responsive.len();
+
+                    info!(
+                        "Discovery round {}: polled {} devices, found {} new neighbors, {} responded",
+                        round, results_count, neighbor_count, responsive_count
+                    );
+
+                    // Accumulate results.
+                    all_results.extend(round_results);
+
+                    // Sort all accumulated results by IP.
+                    all_results.sort_by(|a, b| {
+                        let a_ip: std::net::IpAddr = a.ip.parse().unwrap_or(
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)),
+                        );
+                        let b_ip: std::net::IpAddr = b.ip.parse().unwrap_or(
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)),
+                        );
+                        a_ip.cmp(&b_ip)
+                    });
+
+                    // Write accumulated results to output URL.
+                    match serde_json::to_string_pretty(&all_results) {
+                        Ok(json) => {
+                            match ayurl::put(&output_url).text(json).await {
+                                Ok(_) => info!("results written to {}", output_url),
+                                Err(e) => warn!("failed to write output: {}", e),
+                            }
+                        }
+                        Err(e) => warn!("serialization failed: {}", e),
+                    }
+
+                    if responsive_count == 0 {
+                        info!("Discovery complete after {} rounds", round);
+                        break;
+                    }
+
+                    // Create Device entries for responsive newly discovered IPs.
+                    let new_devices: Vec<aycallhome::Device> = responsive
+                        .iter()
+                        .map(|(ip, _sys_name)| device_from_discovered_ip(ip))
+                        .collect();
+
+                    // Add new devices to the growing list and mark their IPs as known.
+                    for device in &new_devices {
+                        if let Some(ref ip) = device.last_ipv4 {
+                            known_ips.insert(ip.clone());
+                        }
+                        if let Some(ref ip) = device.last_ipv6 {
+                            known_ips.insert(ip.clone());
+                        }
+                    }
+                    discovery_devices.extend(new_devices);
+
+                    // Write updated device list to discover URL.
+                    match serde_json::to_string_pretty(&discovery_devices) {
+                        Ok(json) => {
+                            match ayurl::put(discover_url).text(json).await {
+                                Ok(_) => info!("device list written to {}", discover_url),
+                                Err(e) => warn!("failed to write device list: {}", e),
+                            }
+                        }
+                        Err(e) => warn!("device list serialization failed: {}", e),
+                    }
+
+                    // The next batch is only the newly discovered devices.
+                    discovery_devices = discovery_devices
+                        .iter()
+                        .filter(|d| {
+                            d.serial.starts_with("discovered-")
+                                && (d.last_ipv4.as_ref().map(|ip| {
+                                    all_results.iter().all(|r| &r.ip != ip)
+                                }).unwrap_or(false)
+                                || d.last_ipv6.as_ref().map(|ip| {
+                                    all_results.iter().all(|r| &r.ip != ip)
+                                }).unwrap_or(false))
+                        })
+                        .cloned()
+                        .collect();
+
+                    // If somehow no unpolled devices remain, stop.
+                    if discovery_devices.is_empty() {
+                        info!("Discovery complete after {} rounds (no unpolled devices)", round);
+                        break;
+                    }
+                }
+            } else {
+                // ── Standard (non-discovery) bulk mode ────────────────────────
+                let devices = dedup_devices(all_devices, &ip_policy);
+                info!("after deduplication: {} unique devices", devices.len());
+
+                let mut results = poll_devices(
+                    devices,
+                    &ip_policy,
+                    &version,
+                    provider_arc,
+                    parallel,
+                    start_timeout,
+                    main_timeout,
+                    include_addresses,
+                )
+                .await;
+
+                // Sort by IP
+                results.sort_by(|a, b| {
+                    let a_ip: std::net::IpAddr = a.ip.parse().unwrap_or(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)),
+                    );
+                    let b_ip: std::net::IpAddr = b.ip.parse().unwrap_or(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)),
+                    );
+                    a_ip.cmp(&b_ip)
                 });
 
-                tasks.push(task);
-            }
+                info!("collected {} results", results.len());
 
-            // Collect results
-            let mut results: Vec<aysnmp::types::DeviceStatus> = Vec::new();
-            for task in tasks {
-                match task.await {
-                    Ok(Some(status)) => results.push(status),
-                    Ok(None) => {}
+                match serde_json::to_string_pretty(&results) {
+                    Ok(json) => {
+                        match ayurl::put(&output_url).text(json).await {
+                            Ok(_) => {
+                                info!("results written to {}", output_url);
+                            }
+                            Err(e) => {
+                                eprintln!("failed to write output: {}", e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
                     Err(e) => {
-                        warn!("task join error: {}", e);
+                        eprintln!("serialization failed: {}", e);
+                        std::process::exit(1);
                     }
-                }
-            }
-
-            // Sort by IP
-            results.sort_by(|a, b| {
-                let a_ip: std::net::IpAddr = a.ip.parse().unwrap_or(std::net::IpAddr::V4(
-                    std::net::Ipv4Addr::new(0, 0, 0, 0),
-                ));
-                let b_ip: std::net::IpAddr = b.ip.parse().unwrap_or(std::net::IpAddr::V4(
-                    std::net::Ipv4Addr::new(0, 0, 0, 0),
-                ));
-                a_ip.cmp(&b_ip)
-            });
-
-            info!("collected {} results", results.len());
-
-            // Serialize and save
-            match serde_json::to_string_pretty(&results) {
-                Ok(json) => {
-                    match ayurl::put(&output_url).text(json).await {
-                        Ok(_) => {
-                            info!("results written to {}", output_url);
-                        }
-                        Err(e) => {
-                            eprintln!("failed to write output: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("serialization failed: {}", e);
-                    std::process::exit(1);
                 }
             }
         }
