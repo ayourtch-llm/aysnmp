@@ -219,13 +219,15 @@ pub enum SnmpVersion {
 
 **Conversion to oside's SnmpVersion:**
 - `V2c { community }` → `oside::SnmpVersion::V2c(community)`
-- `V3 { auth_algorithm: None, .. }` → oside's `AuthAlgorithm::None`
-  (oside has its own `None` variant, distinct from Rust's `Option::None`)
-- `V3 { auth_algorithm: Some(HmacMd5), .. }` → oside's `AuthAlgorithm::HmacMd5`
-- `V3 { priv_algorithm: None, .. }` → oside's `PrivAlgorithm::None`
-- `V3 { priv_algorithm: Some(Des), .. }` → oside's `PrivAlgorithm::DesCbc`
+- `V3 { auth_algorithm: None, .. }` → oside's `auth_algorithm: None`
+  (Rust `Option::None` — oside's V3 struct wraps auth/priv in `Option`)
+- `V3 { auth_algorithm: Some(HmacMd5), .. }` → `Some(oside::AuthAlgorithm::HmacMd5)`
+- `V3 { auth_algorithm: Some(HmacSha1), .. }` → `Some(oside::AuthAlgorithm::HmacSha1)`
+- `V3 { priv_algorithm: None, .. }` → oside's `priv_algorithm: None`
+  (Rust `Option::None`)
+- `V3 { priv_algorithm: Some(Des), .. }` → `Some(oside::PrivAlgorithm::DesCbc)`
   (note: oside uses `DesCbc`, not `Des`)
-- `V3 { priv_algorithm: Some(Aes128), .. }` → oside's `PrivAlgorithm::Aes128`
+- `V3 { priv_algorithm: Some(Aes128), .. }` → `Some(oside::PrivAlgorithm::Aes128)`
 
 ### AuthAlgorithm and PrivAlgorithm
 
@@ -332,12 +334,12 @@ a unified per-interface view. All walks are performed on a single
 `OsideSnmpSession` inside one `spawn_blocking` call (both session creation
 and all walks happen inside the closure).
 
-**Mandatory vs best-effort walks:** The `SYS_NAME` value is obtained from
-the initial probe (see IP Version Selection below) and is the only mandatory
-result. All other walks are best-effort: if a walk returns `EmptyWalkResult`,
-the corresponding fields are set to `None` or empty `Vec`. This is expected
-for non-Cisco devices (no CDP, no `LOC_IF_*`, no `SYS_CHASSIS_ID`), or
-devices that simply don't support certain MIBs.
+**Best-effort walks:** All walks performed by this function are best-effort.
+If any walk returns `EmptyWalkResult`, the corresponding fields are set to
+`None` or empty `Vec`. This is expected for non-Cisco devices (no CDP,
+no `LOC_IF_*`, no `SYS_CHASSIS_ID`), or devices that simply don't support
+certain MIBs. The device's reachability is already confirmed by the IP
+version selection probe before this function is called.
 
 Steps:
 
@@ -358,9 +360,10 @@ Steps:
 5. Walk LLDP management address table (`LLDP_REM_MAN_ADDR`) — the IP
    address is encoded in the OID suffix, not the value. Parse address
    subtype (1=IPv4, 2=IPv6) and address bytes from the OID index.
-6. Walk system OIDs (`SYS_UPTIME`, `SYS_CONTACT`, `SYS_LOCATION`,
-   `SYS_DESCRIPTION`) — single-value leaf walks. (`SYS_NAME` is already
-   available from the probe.)
+6. Walk system OIDs (`SYS_NAME`, `SYS_UPTIME`, `SYS_CONTACT`,
+   `SYS_LOCATION`, `SYS_DESCRIPTION`) — single-value leaf walks.
+   (The probe also retrieves `SYS_NAME` but that value is discarded;
+   this function re-walks it to keep the API self-contained.)
 7. Walk chassis ID from both `SYS_CHASSIS_ID` (Cisco-proprietary) and
    `LLDP_LOC_CHASSIS_ID` (vendor-neutral). Use whichever returns a
    non-empty value; if both return data, keep both (Cisco-specific in
