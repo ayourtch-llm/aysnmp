@@ -326,7 +326,8 @@ which is equivalent to a GET.
 pub async fn get_device_interface_status(
     target: &str,
     credential: &SnmpCredential,
-    sys_name: Option<String>,  // pre-fetched from probe, if available
+    sys_name: Option<String>,      // pre-fetched from probe, if available
+    include_addresses: bool,       // if true, walk IP address tables
 ) -> Result<DeviceStatus>
 ```
 
@@ -334,6 +335,10 @@ Performs multiple SNMP walks and correlates the results by ifIndex to produce
 a unified per-interface view. All walks are performed on a single
 `OsideSnmpSession` inside one `spawn_blocking` call (both session creation
 and all walks happen inside the closure).
+
+If `include_addresses` is `true`, additional walks are performed after step 8
+to populate `ipv4_addresses` and `ipv6_addresses` on each `InterfaceStatus`
+(see step 9 below). When `false`, those fields are left as empty `Vec`s.
 
 **Best-effort walks:** All walks performed by this function are best-effort.
 If any walk returns `EmptyWalkResult`, the corresponding fields are set to
@@ -373,6 +378,21 @@ Steps:
    Use the value at OID suffix `.1` (the chassis entity). If that entry
    is empty or missing, use the first non-empty value from the walk.
    If the walk fails entirely, set `serial` to `None`.
+9. **IP address discovery** (only when `include_addresses=true`):
+   - Walk `IP_AD_ENT_IF_INDEX` (`.1.3.6.1.2.1.4.20.1.2`): the OID suffix
+     is the IPv4 address; the value is the ifIndex. Build an
+     `addr → ifIndex` mapping. Store bare IPv4 addresses (no mask/CIDR)
+     in `ipv4_addresses`.
+   - Walk `IP_ADDRESS_IF_INDEX` (`.1.3.6.1.2.1.4.34.1.3`, a column of
+     `IP_ADDRESS_TABLE`). Index structure:
+     `<addrType>.<addrLen>.<addr bytes...>`. Process only addrType=2 (IPv6).
+     Decode the 16 address bytes from the OID suffix into a colon-hex
+     string and append to `ipv6_addresses`. If this walk yields any IPv6
+     entries, the legacy walk below is skipped.
+   - If `IP_ADDRESS_IF_INDEX` yielded no IPv6 addresses, walk
+     `IPV6_ADDR_ENTRY` (`.1.3.6.1.2.1.55.1.8`). Index structure:
+     `<ifIndex>.<16 addr bytes>`. Decode the address bytes from the OID
+     suffix and append to `ipv6_addresses`.
 
 ---
 
@@ -485,8 +505,14 @@ pub struct InterfaceStatus {
     pub crc_errors: Option<u64>,
     pub output_drops: Option<u64>,
     pub neighbors: Vec<Neighbor>,
+    pub ipv4_addresses: Vec<String>,  // bare addresses, e.g. "192.168.1.1"; populated only when include_addresses=true
+    pub ipv6_addresses: Vec<String>,  // colon-hex strings; populated only when include_addresses=true
 }
 ```
+
+`ipv4_addresses` and `ipv6_addresses` are always present in the struct but
+contain empty `Vec`s unless `get_device_interface_status` was called with
+`include_addresses=true`.
 
 ### Neighbor (CDP + LLDP unified)
 
@@ -588,6 +614,17 @@ Constants are named according to their MIB names.
 | LLDP_REM_SYS_NAME         | .1.0.8802.1.1.2.1.4.1.1.9       | Column .9 |
 | LLDP_REM_SYS_DESC         | .1.0.8802.1.1.2.1.4.1.1.10      | Column .10 |
 | LLDP_REM_MAN_ADDR         | .1.0.8802.1.1.2.1.4.2.1.4       | IP in OID suffix; see LLDP Field Mapping |
+
+### IP Address Tables
+
+| Constant              | OID                              | Notes |
+|-----------------------|----------------------------------|-------|
+| IP_AD_ENT_ADDR        | .1.3.6.1.2.1.4.20.1.1           | ipAdEntAddr; OID suffix is the IPv4 address |
+| IP_AD_ENT_IF_INDEX    | .1.3.6.1.2.1.4.20.1.2           | ipAdEntIfIndex; value is ifIndex |
+| IP_AD_ENT_NET_MASK    | .1.3.6.1.2.1.4.20.1.3           | ipAdEntNetMask; value is subnet mask |
+| IP_ADDRESS_TABLE      | .1.3.6.1.2.1.4.34               | ipAddressTable walk root |
+| IP_ADDRESS_IF_INDEX   | .1.3.6.1.2.1.4.34.1.3           | ipAddressIfIndex column; index: addrType.addrLen.addr bytes |
+| IPV6_ADDR_ENTRY       | .1.3.6.1.2.1.55.1.8             | ipv6AddrEntry (legacy); index: ifIndex.16 addr bytes |
 
 ### ARP and MAC
 
@@ -707,15 +744,23 @@ a built-in cache (using `RwLock<HashMap>`) keyed by device IP.
 ### CLI Arguments (indicative)
 
 ```
-aysnmp walk --target <IP> --community <str> --oid <oid>
-aysnmp status --target <IP> --community <str>
-aysnmp bulk --source-url <URL> [--source-url <URL> ...] \
-            --output-url <URL> \
-            --community <str> \
-            [--parallel <N>] \
-            [--ip-policy <prefer-v6|prefer-v4|v6-only|v4-only>] \
-            [--start-timeout <ms>] \
-            [--main-timeout <ms>]
+aysnmp walk   --target <IP> --oid <oid>
+              [--timeout <ms>]          # default 5000ms (CLI default; library default is 500ms)
+              (--community <str> | --v3-user <user> [...])
+
+aysnmp status --target <IP>
+              [--timeout <ms>]          # default 5000ms
+              [--include-addresses]
+              (--community <str> | --v3-user <user> [...])
+
+aysnmp bulk   --source-url <URL> [--source-url <URL> ...]
+              --output-url <URL>
+              [--parallel <N>]
+              [--ip-policy <prefer-v6|prefer-v4|v6-only|v4-only>]
+              [--start-timeout <ms>]    # default 200ms; used for SYS_NAME probe
+              [--main-timeout <ms>]     # default 500ms; used for all subsequent walks
+              [--include-addresses]
+              (--community <str> | --v3-user <user> [...])
 ```
 
 **SNMP version selection:** If `--v3-user` is provided, SNMPv3 is used
@@ -724,3 +769,10 @@ SNMPv2c is used. Providing neither is an error.
 
 SNMPv3 arguments: `--v3-user`, `--v3-auth-algo`, `--v3-auth-pass`,
 `--v3-priv-algo`, `--v3-priv-pass`.
+
+**Timeout defaults:** The library's `SnmpCredential::new()` defaults to
+500ms (SNMP_MAIN_TIMEOUT). The CLI's `walk` and `status` subcommands
+independently default to 5000ms via `--timeout` to be more forgiving for
+interactive use. The `bulk` subcommand uses separate `--start-timeout`
+(200ms, SNMP_START_TIMEOUT) and `--main-timeout` (500ms, SNMP_MAIN_TIMEOUT)
+arguments.
