@@ -152,11 +152,11 @@ pub enum SnmpValue {
 }
 
 impl SnmpValue {
-    /// Widens any integer-like variant to i64.
-    /// Works for Integer, Int32, Counter32, Counter64, Gauge.
+    /// Returns the value as i64 for signed integer types only.
+    /// Works for Integer, Int32.
     pub fn as_i64(&self) -> Option<i64>;
 
-    /// Widens any unsigned-like variant to u64.
+    /// Returns the value as u64 for unsigned/counter types.
     /// Works for Counter32, Counter64, Gauge, TimeTicks.
     pub fn as_u64(&self) -> Option<u64>;
 
@@ -170,14 +170,23 @@ impl SnmpValue {
 impl Display for SnmpValue { /* human-readable; Bytes shown as lossy UTF-8 */ }
 ```
 
-**Conversion from oside's SnmpValue:**
-- `oside::SnmpValue::OctetString(bytes)` → `SnmpValue::Bytes(bytes)` (raw bytes preserved)
+**Conversion from oside's SnmpValue (complete mapping):**
+- `oside::SnmpValue::Integer(v)` → `SnmpValue::Integer(v)`
 - `oside::SnmpValue::SimpleInt32(v)` → `SnmpValue::Int32(v)`
+- `oside::SnmpValue::OctetString(bytes)` → `SnmpValue::Bytes(bytes)` (raw bytes preserved)
+- `oside::SnmpValue::ObjectIdentifier(ber_oid)` → `SnmpValue::Oid(Oid::new(&ber_oid.to_string()))`
+- `oside::SnmpValue::IpAddress(addr)` → `SnmpValue::IpAddress(addr.to_string())`
+  (oside's `IpAddress` wraps `Ipv4Address`, a newtype around `std::net::Ipv4Addr`)
+- `oside::SnmpValue::Counter32(v)` → `SnmpValue::Counter32(v)`
+- `oside::SnmpValue::Counter64(v)` → `SnmpValue::Counter64(v)`
+- `oside::SnmpValue::Gauge32(v)` → `SnmpValue::Gauge(v)` (note name difference)
 - `oside::SnmpValue::TimeTicks(centisecs)` → `SnmpValue::TimeTicks(centisecs as u64 * 10)`
+  (centiseconds to milliseconds conversion happens here, once)
+- `oside::SnmpValue::Opaque(bytes)` → `SnmpValue::Opaque(bytes)`
+- `oside::SnmpValue::Null` → `SnmpValue::Null`
 - `oside::SnmpValue::NoSuchObject`, `NoSuchInstance` → logged as `warn!`, entry skipped
 - `oside::SnmpValue::EndOfMibView` → walk terminates normally (not an error)
 - `oside::SnmpValue::Unknown(_)` → logged as `warn!`, entry skipped
-- Other variants map directly by name.
 
 Extraction from oside's `Value<T>` wrapper: both `SnmpVarBind.name`
 (the OID, `Value<BerOid>`) and `SnmpVarBind.value` (the SNMP value,
@@ -356,8 +365,10 @@ Steps:
    `LLDP_LOC_CHASSIS_ID` (vendor-neutral). Use whichever returns a
    non-empty value; if both return data, keep both (Cisco-specific in
    `chassis_id`, LLDP in `lldp_chassis_id`).
-8. Walk `ENT_PHYSICAL_SERIAL_NUM` to retrieve the device serial number
-   (chassis serial is typically at index `.1`).
+8. Walk `ENT_PHYSICAL_SERIAL_NUM` to retrieve the device serial number.
+   Use the value at OID suffix `.1` (the chassis entity). If that entry
+   is empty or missing, use the first non-empty value from the walk.
+   If the walk fails entirely, set `serial` to `None`.
 
 ---
 
@@ -703,5 +714,9 @@ aysnmp bulk --source-url <URL> [--source-url <URL> ...] \
             [--main-timeout <ms>]
 ```
 
-SNMPv3 arguments (`--v3-user`, `--v3-auth-algo`, `--v3-auth-pass`,
-`--v3-priv-algo`, `--v3-priv-pass`) replace `--community` when using v3.
+**SNMP version selection:** If `--v3-user` is provided, SNMPv3 is used
+(and `--community` is ignored). Otherwise, `--community` is required and
+SNMPv2c is used. Providing neither is an error.
+
+SNMPv3 arguments: `--v3-user`, `--v3-auth-algo`, `--v3-auth-pass`,
+`--v3-priv-algo`, `--v3-priv-pass`.
