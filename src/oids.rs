@@ -27,8 +27,8 @@ pub const IF_HC_IN_UCAST_PKTS: &str = ".1.3.6.1.2.1.31.1.1.1.7";
 pub const IF_HC_OUT_UCAST_PKTS: &str = ".1.3.6.1.2.1.31.1.1.1.11";
 
 // Cisco Local Interface (proprietary)
-pub const LOC_IF_INPUT_CRC: &str = ".1.3.6.1.4.1.9.2.2.1.1.6";
-pub const LOC_IF_OUTPUT_QUEUE_DROPS: &str = ".1.3.6.1.4.1.9.2.2.1.1.12";
+pub const LOC_IF_INPUT_CRC: &str = ".1.3.6.1.4.1.9.2.2.1.1.12";
+pub const LOC_IF_OUTPUT_QUEUE_DROPS: &str = ".1.3.6.1.4.1.9.2.2.1.1.27";
 
 // CDP
 pub const CDP_CACHE_ENTRY: &str = ".1.3.6.1.4.1.9.9.23.1.2.1.1";
@@ -206,8 +206,8 @@ mod tests {
 
     #[test]
     fn test_known_cisco_local_oids() {
-        assert_eq!(LOC_IF_INPUT_CRC, ".1.3.6.1.4.1.9.2.2.1.1.6");
-        assert_eq!(LOC_IF_OUTPUT_QUEUE_DROPS, ".1.3.6.1.4.1.9.2.2.1.1.12");
+        assert_eq!(LOC_IF_INPUT_CRC, ".1.3.6.1.4.1.9.2.2.1.1.12");
+        assert_eq!(LOC_IF_OUTPUT_QUEUE_DROPS, ".1.3.6.1.4.1.9.2.2.1.1.27");
     }
 
     #[test]
